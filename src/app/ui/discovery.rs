@@ -13,12 +13,14 @@ impl App {
                 .default_width(260.0)
                 .show(ctx, |ui| {
                     ui.add_space(12.0);
-                    ui.heading("Workspace");
+                    ui.heading("Scan workspace");
+                    ui.label(RichText::new("Find secrets in Git history").weak());
                     ui.add_space(8.0);
                     ui.horizontal(|ui| { super::icons::show(ui, super::icons::Icon::Repository); ui.label("Current repository"); });
                     ui.label(mask_known_values(&self.repo, known_values));
                     ui.separator();
-                    ui.label("Scanner");
+                    ui.label(RichText::new("SCAN SETTINGS").small().strong());
+                    ui.label("Scanners");
                     let previous_scanner = self.scanner;
                     ui.add_enabled_ui(!busy, |ui| {
                         egui::ComboBox::from_id_salt("scanner")
@@ -44,7 +46,7 @@ impl App {
                     if self.scanner != previous_scanner { self.request_scan(); }
                     if ui.horizontal(|ui| {
                         super::icons::show(ui, super::icons::Icon::Scan);
-                        ui.add_enabled(!busy && !self.repo.is_empty(), egui::Button::new("Scan repository")).clicked()
+                        ui.add_enabled(!busy && !self.repo.is_empty(), egui::Button::new(RichText::new("Scan repository").strong()).fill(Color32::from_rgb(35, 104, 101)).min_size(egui::vec2(170.0, 36.0))).clicked()
                     }).inner
                     {
                         self.request_scan();
@@ -105,13 +107,11 @@ impl App {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 super::icons::show(ui, super::icons::Icon::Finding);
-                ui.heading("Secret workspaces");
+                ui.heading("Scan results");
                 ui.label(RichText::new(format!("{}", self.linked_groups.len())).weak());
             });
-            ui.label(RichText::new("Select an investigation, then open its findings and actions.").weak());
-            if ui.add_enabled(self.selected.is_some() && !busy, egui::Button::new("Open secret resolution →")).clicked() {
-                self.page = Page::Resolution;
-            }
+            ui.label(RichText::new("Choose a finding to review its evidence, history, and redaction options.").weak());
+            ui.add_space(8.0);
             if !self.findings.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Classification:");
@@ -168,7 +168,7 @@ impl App {
                             if f.secret.is_empty() { " · value unavailable" } else { "" }
                         );
                         if ui
-                            .add_enabled(!busy, egui::Button::new(text).selected(self.selected.is_some_and(|selected| group.contains(&selected))))
+                            .add_enabled(!busy, egui::Button::new(format!("{text}\n\nReview finding →")).min_size(egui::vec2(ui.available_width(), 0.0)).selected(self.selected.is_some_and(|selected| group.contains(&selected))))
                             .clicked()
                         {
                             self.history_output = None;

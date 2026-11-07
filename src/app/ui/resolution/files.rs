@@ -207,28 +207,18 @@ impl App {
                 if ui.button("Show proposed preview").clicked() {
                     show_preview = true;
                 }
-                if !self.file_reveal
-                    && known_values.iter().any(|value| {
-                        value.contains(['\n', '\r'])
-                            && (comparison.original.contains(value)
-                                || comparison.rewritten.contains(value))
-                    })
-                {
-                    ui.colored_label(Color32::YELLOW, "A known multiline value occurs in this file; reveal it to inspect the comparison.");
-                } else {
-                    super::diff::render_diff(
-                        ui,
-                        &mut self.diff_cache,
-                        "actual_diff",
-                        &finding.file,
-                        &comparison.original,
-                        &comparison.rewritten,
-                        known_values,
-                        self.file_reveal,
-                        self.file_side_by_side,
-                        &reported,
-                    );
-                }
+                super::diff::render_diff(
+                    ui,
+                    &mut self.diff_cache,
+                    "actual_diff",
+                    &finding.file,
+                    &comparison.original,
+                    &comparison.rewritten,
+                    known_values,
+                    self.file_reveal,
+                    self.file_side_by_side,
+                    &reported,
+                );
             } else {
                 if let Some((_, Err(error))) =
                     self.file_comparison.as_ref().filter(|(i, _)| i == index)
@@ -241,36 +231,31 @@ impl App {
                     }
                     Ok(preview) => {
                         ui.label(RichText::new(format!("{} exact replacement(s) · hover removed lines for scanner evidence", preview.replacements)).small().weak());
-                        if !self.file_reveal
-                            && known_values.iter().any(|value| {
-                                value.contains(['\n', '\r'])
-                                    && (preview.original.contains(value)
-                                        || preview.rewritten.contains(value))
-                            })
-                        {
-                            ui.colored_label(Color32::YELLOW, "A known multiline value occurs in this file; reveal it to inspect the content.");
-                        } else {
-                            super::diff::render_diff(
-                                ui,
-                                &mut self.diff_cache,
-                                "preview_diff",
-                                &finding.file,
-                                &preview.original,
-                                &preview.rewritten,
-                                known_values,
-                                self.file_reveal,
-                                self.file_side_by_side,
-                                &reported,
-                            );
-                        }
+                        super::diff::render_diff(
+                            ui,
+                            &mut self.diff_cache,
+                            "preview_diff",
+                            &finding.file,
+                            &preview.original,
+                            &preview.rewritten,
+                            known_values,
+                            self.file_reveal,
+                            self.file_side_by_side,
+                            &reported,
+                        );
                     }
                 }
             }
         } else {
             ui.vertical_centered(|ui| {
                 ui.add_space(60.0);
-                ui.heading("Inspect an affected file");
-                ui.weak("Choose a file in the panel to see its proposed redaction.");
+                if busy {
+                    ui.spinner();
+                    ui.label("Loading file or history…");
+                } else {
+                    ui.heading("Inspect an affected file");
+                    ui.weak("Choose a file in the panel to see its proposed redaction.");
+                }
             });
         }
         if show_preview {

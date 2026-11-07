@@ -8,14 +8,20 @@ impl App {
         busy: bool,
     ) {
         ui.separator();
-        ui.label(RichText::new("PREPARE REDACTED HISTORY").small().weak());
+        ui.label(RichText::new("PREPARE REDACTED HISTORY").small().strong());
+        let selected_count = self.checked.iter().filter(|checked| **checked).count();
+        ui.label(format!(
+            "Redaction target: current exact value · {selected_count} selected branch(es)"
+        ));
+        ui.label(RichText::new("All matching text in selected branch history will be replaced with [REDACTED]. Linked values are separate targets.").small().weak());
         ui.label("New mirror path");
         ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.destination));
         ui.label(RichText::new("Creates new branches in a separate mirror. Original refs in that mirror remain sensitive. No push is performed. Exact-value and scanner checks run after rewriting; review their coverage and results.").small().weak());
         if ui
             .add_enabled(
                 !busy && self.checked.iter().any(|x| *x) && !self.destination.is_empty(),
-                egui::Button::new("Create redacted branches"),
+                egui::Button::new(RichText::new("Create redacted branches").strong())
+                    .fill(Color32::from_rgb(35, 104, 101)),
             )
             .clicked()
         {

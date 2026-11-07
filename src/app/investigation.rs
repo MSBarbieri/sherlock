@@ -29,12 +29,28 @@ fn mask_detected_value(text: &str, value: &str) -> String {
 }
 
 pub(super) fn mask_known_values(text: &str, values: &[String]) -> String {
-    values
-        .iter()
-        .filter(|value| !value.is_empty())
-        .fold(text.to_owned(), |masked, value| {
-            masked.replace(value, "[MASKED]")
-        })
+    let mut covered = vec![false; text.len()];
+    for value in values.iter().filter(|value| !value.is_empty()) {
+        for (start, _) in text.char_indices() {
+            if text[start..].starts_with(value) {
+                covered[start..start + value.len()].fill(true);
+            }
+        }
+    }
+    let mut result = String::new();
+    let mut masking = false;
+    for (index, ch) in text.char_indices() {
+        if covered[index] {
+            if !masking {
+                result.push_str("[MASKED]");
+                masking = true;
+            }
+        } else {
+            result.push(ch);
+            masking = false;
+        }
+    }
+    result
 }
 
 pub(super) fn workspace_finding_matches(
@@ -127,6 +143,14 @@ mod tests {
         assert_eq!(
             mask_detected_value(&finding.file, &finding.secret),
             "config/[MASKED].env"
+        );
+    }
+
+    #[test]
+    fn masks_overlapping_values_without_leaving_fragments() {
+        assert_eq!(
+            mask_known_values("prefix abcdef suffix", &["abcde".into(), "cdef".into()]),
+            "prefix [MASKED] suffix"
         );
     }
 }

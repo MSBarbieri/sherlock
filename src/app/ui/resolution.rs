@@ -108,7 +108,7 @@ impl App {
                 for report in &f.evidence { ui.label(format!("{} · {}", mask_known_values(report.scanner, &known_values), mask_known_values(&report.rule, &known_values))); }
                 let related = self.linked_groups.iter().find(|group| group.contains(&index)).cloned().unwrap_or_else(|| vec![index]);
                 self.render_related_findings(ui, index, &f, &related, busy, known_values, &mut select_related);
-                if ui.add_enabled(!busy, egui::Button::new("Inspect history and file changes")).clicked() {
+                if ui.add_enabled(!busy, egui::Button::new(RichText::new("Review history and redaction preview →").strong()).fill(Color32::from_rgb(35, 104, 101))).clicked() {
                     self.inspection_open = true;
                     self.file_preview = None;
                     self.file_comparison = None;

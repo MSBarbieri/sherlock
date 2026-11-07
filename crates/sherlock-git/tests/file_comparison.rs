@@ -15,6 +15,26 @@ fn git(repo: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn preview_replaces_repeated_multiline_values() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    git(repo, &["init", "-q"]);
+    git(repo, &["config", "user.name", "Test"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    fs::write(
+        repo.join("config"),
+        "before first\nsecond after\nfirst\nsecond\n",
+    )
+    .unwrap();
+    git(repo, &["add", "config"]);
+    git(repo, &["commit", "-qm", "original"]);
+    let commit = git(repo, &["rev-parse", "HEAD"]);
+    let preview = sherlock_git::preview_file(repo, &commit, "config", "first\nsecond").unwrap();
+    assert_eq!(preview.replacements, 2);
+    assert_eq!(preview.rewritten, "before [REDACTED] after\n[REDACTED]\n");
+}
+
+#[test]
 fn compares_actual_file_contents_from_the_corresponding_commits() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path();

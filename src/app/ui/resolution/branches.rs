@@ -10,7 +10,7 @@ impl App {
         known_values: &[String],
     ) {
         if ui
-            .add_enabled(!busy, egui::Button::new("Find branches for this value"))
+            .add_enabled(!busy, egui::Button::new("Find affected branches"))
             .clicked()
         {
             let p = self.repo();
@@ -34,7 +34,7 @@ impl App {
         if ui
             .add_enabled(
                 !busy && !f.secret.is_empty(),
-                egui::Button::new("Show related commit history"),
+                egui::Button::new("Review commit history"),
             )
             .clicked()
         {
@@ -81,7 +81,11 @@ impl App {
                     if let Some(commit) = super::super::graph::show(
                         ui,
                         view,
-                        &self.branches,
+                        if self.branch_snapshot_stale {
+                            &[]
+                        } else {
+                            &self.branches
+                        },
                         &self.checked,
                         self.history_selected_commit.as_deref(),
                         known_values,
@@ -183,6 +187,23 @@ impl App {
                     .weak(),
             );
         });
+        ui.label(RichText::new("Choose branches to include. The exact current value is replaced throughout their history; commits cannot be selected individually.").small().weak());
+        if !self.branches.is_empty() {
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Select all branches"))
+                    .clicked()
+                {
+                    self.checked.fill(true);
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Clear selection"))
+                    .clicked()
+                {
+                    self.checked.fill(false);
+                }
+            });
+        }
         if self.branch_snapshot_stale {
             ui.colored_label(
                 Color32::YELLOW,
