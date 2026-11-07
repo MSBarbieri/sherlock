@@ -57,28 +57,20 @@ impl App {
             self.status = "Preparing redacted branches…".into();
             self.task(move || {
                 ResultMessage::Rewrite((|| {
-                    let status = sherlock_git::rewrite_related_at(&p, &d, &occurrences, &refs)?;
-                    let names: Vec<String> = (1..=refs.len())
-                        .map(|i| format!("refs/heads/sherlock/redacted-{i}"))
-                        .collect();
-                    let output_refs = sherlock_git::snapshot_refs(&d, &names).map_err(|e| {
-                        format!(
-                            "Rewrite finished in {}, but output refs could not be recorded: {e}",
-                            d.display()
-                        )
-                    })?;
+                    let result =
+                        sherlock_git::rewrite_related_with_mapping(&p, &d, &occurrences, &refs)?;
                     Ok((
                         PreparedRewrite {
                             source: p,
                             destination: d,
                             source_refs: refs.iter().map(|entry| entry.name.clone()).collect(),
-                            source_tips: refs.iter().map(|entry| entry.tip.clone()).collect(),
+                            commits: result.commits,
                             excluded_refs,
                             has_unplaced_findings,
-                            refs: output_refs,
+                            refs: result.refs,
                             value,
                         },
-                        status,
+                        result.status,
                     ))
                 })())
             });

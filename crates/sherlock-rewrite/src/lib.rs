@@ -185,6 +185,21 @@ pub fn redact(
     needle: &[u8],
     replacement: &[u8],
 ) -> Result<Vec<String>, String> {
+    Ok(redact_with_mapping(repo, tips, needle, replacement)?.tips)
+}
+
+/// Output commit IDs and correspondence for every traversed commit.
+pub struct RewriteResult {
+    pub tips: Vec<String>,
+    pub commits: HashMap<String, String>,
+}
+
+pub fn redact_with_mapping(
+    repo: &Path,
+    tips: &[String],
+    needle: &[u8],
+    replacement: &[u8],
+) -> Result<RewriteResult, String> {
     if needle.is_empty() {
         return Err("Cannot redact an empty value".into());
     }
@@ -218,12 +233,17 @@ pub fn redact(
             "The value was not found in any supported text blob in the selected history".into(),
         );
     }
-    tips.iter()
+    let rewritten_tips = tips
+        .iter()
         .map(|tip| {
             rw.commits
                 .get(tip)
                 .cloned()
-                .ok_or_else(|| "Tip was not traversed".into())
+                .ok_or_else(|| "Tip was not traversed".to_owned())
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(RewriteResult {
+        tips: rewritten_tips,
+        commits: rw.commits,
+    })
 }

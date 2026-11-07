@@ -26,6 +26,45 @@ pub fn compare_files(
     })
 }
 
+/// Compare a recorded correspondence while the output refs still match the rewrite.
+pub fn compare_recorded_files(
+    repo: &Path,
+    refs: &[crate::RefSnapshot],
+    commits: &std::collections::HashMap<String, String>,
+    original: &str,
+    path: &str,
+) -> Result<FileComparison, String> {
+    if original.is_empty() || !original.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("No valid commit is available for this finding.".into());
+    }
+    let mut matches = commits.iter().filter(|(id, _)| id.starts_with(original));
+    let (original, rewritten) = matches.next().ok_or(
+        "No correspondence is recorded for this commit; it may be outside the selected histories.",
+    )?;
+    if matches.next().is_some() {
+        return Err("The finding's abbreviated commit ID is ambiguous.".into());
+    }
+    if refs.is_empty() {
+        return Err("No output refs were recorded for this rewrite.".into());
+    }
+    let names: Vec<_> = refs.iter().map(|entry| entry.name.clone()).collect();
+    let check = || -> Result<(), String> {
+        let current = crate::snapshot_refs(repo, &names).map_err(|_| {
+            "A rewritten branch is unavailable; comparison is unavailable.".to_owned()
+        })?;
+        if current.iter().zip(refs).any(|(a, b)| a.tip != b.tip) {
+            return Err(
+                "A rewritten branch changed since preparation; comparison is unavailable.".into(),
+            );
+        }
+        Ok(())
+    };
+    check()?;
+    let result = compare_files(repo, original, rewritten, path)?;
+    check()?;
+    Ok(result)
+}
+
 /// Preview one exact value in one historical file. Binary and non-UTF-8 files cannot
 /// be displayed; a successful preview is not evidence about any other file or commit.
 pub fn preview_file(
@@ -36,9 +75,6 @@ pub fn preview_file(
 ) -> Result<FilePreview, String> {
     if path.is_empty() || value.is_empty() || value.as_bytes().contains(&0) {
         return Err("A file path and a non-binary detected value are required.".into());
-    }
-    if value.contains(['\n', '\r']) {
-        return Err("Multiline values cannot be displayed in this preview; the rewrite may still process them.".into());
     }
     let original = read_file(repo, commit, path)?;
     let replacements = original.matches(value).count();

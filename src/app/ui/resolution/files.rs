@@ -147,7 +147,7 @@ impl App {
                     .color(Color32::from_rgb(132, 199, 190)),
                 );
                 if showing_actual {
-                    ui.label("Recorded corresponding branch tips");
+                    ui.label("Recorded corresponding commits");
                 } else {
                     ui.label("Exact value · selected commit and file only");
                     ui.label(format!(
@@ -162,129 +162,107 @@ impl App {
             {
                 ui.colored_label(Color32::YELLOW, "The replacement contains a known value.");
             }
-            let correspondence = self
+            let prepared = self
                 .prepared
                 .as_ref()
-                .filter(|p| p.source == self.repo() && p.value == target.secret)
-                .and_then(|p| {
-                    p.source_tips
-                        .iter()
-                        .position(|tip| tip == &finding.commit)
-                        .map(|i| {
-                            (
-                                p.destination.clone(),
-                                p.source_tips[i].clone(),
-                                p.refs[i].clone(),
-                            )
-                        })
-                });
-            if self.prepared.is_some() {
-                if let Some((repo, original, rewritten_ref)) = correspondence {
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("Compare actual rewritten file"))
-                        .clicked()
-                    {
-                        comparison_request =
-                            Some((*index, repo, original, rewritten_ref, finding.file.clone()));
-                    }
+                .filter(|p| p.source == self.repo() && p.value == target.secret);
+            if let Some(p) = prepared {
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Compare actual rewritten file"))
+                    .clicked()
+                {
+                    comparison_request = Some((
+                        *index,
+                        p.destination.clone(),
+                        p.refs.clone(),
+                        p.commits.clone(),
+                        finding.commit.clone(),
+                        finding.file.clone(),
+                    ));
+                }
+            } else if self.prepared.is_some() {
+                ui.weak("No correspondence is recorded for this repository and value.");
+            }
+            let reported: Vec<usize> = related
+                .iter()
+                .filter_map(|&i| {
+                    let item = &self.findings[i];
+                    (item.secret == target.secret
+                        && item.commit == finding.commit
+                        && item.file == finding.file)
+                        .then(|| item.line.parse().ok())
+                        .flatten()
+                })
+                .collect();
+            if let Some((_, Ok(comparison))) =
+                self.file_comparison.as_ref().filter(|(i, _)| i == index)
+            {
+                ui.label(
+                    RichText::new(
+                        "Actual contents at the recorded commits · output refs checked when loaded",
+                    )
+                    .small()
+                    .weak(),
+                );
+                if ui.button("Show proposed preview").clicked() {
+                    show_preview = true;
+                }
+                if !self.file_reveal
+                    && known_values.iter().any(|value| {
+                        value.contains(['\n', '\r'])
+                            && (comparison.original.contains(value)
+                                || comparison.rewritten.contains(value))
+                    })
+                {
+                    ui.colored_label(Color32::YELLOW, "A known multiline value occurs in this file; reveal it to inspect the comparison.");
                 } else {
-                    ui.weak(
-                        "Actual rewritten-commit correspondence is unavailable for this finding.",
+                    super::diff::render_diff(
+                        ui,
+                        &mut self.diff_cache,
+                        "actual_diff",
+                        &finding.file,
+                        &comparison.original,
+                        &comparison.rewritten,
+                        known_values,
+                        self.file_reveal,
+                        self.file_side_by_side,
+                        &reported,
                     );
                 }
-            }
-            match result {
-                Err(error) => {
+            } else {
+                if let Some((_, Err(error))) =
+                    self.file_comparison.as_ref().filter(|(i, _)| i == index)
+                {
                     ui.colored_label(Color32::YELLOW, mask_known_values(error, known_values));
                 }
-                Ok(preview) => {
-                    let reported: Vec<usize> = related
-                        .iter()
-                        .filter_map(|&i| {
-                            let item = &self.findings[i];
-                            (item.secret == target.secret
-                                && item.commit == finding.commit
-                                && item.file == finding.file)
-                                .then(|| item.line.parse().ok())
-                                .flatten()
-                        })
-                        .collect();
-                    if !showing_actual {
-                        ui.label(
-                            RichText::new(format!(
-                            "{} exact replacement(s) · hover removed lines for scanner evidence",
-                            preview.replacements
-                        ))
-                            .small()
-                            .weak(),
-                        );
+                match result {
+                    Err(error) => {
+                        ui.colored_label(Color32::YELLOW, mask_known_values(error, known_values));
                     }
-                    if !self.file_reveal
-                        && known_values.iter().any(|value| {
-                            value.contains(['\n', '\r'])
-                                && (preview.original.contains(value)
-                                    || preview.rewritten.contains(value))
-                        })
-                    {
-                        ui.colored_label(Color32::YELLOW, "A known multiline value occurs in this file; reveal it to inspect the content.");
-                    } else if let Some((comparison_index, Ok(comparison))) = &self.file_comparison {
-                        if comparison_index == index {
-                            ui.separator();
-                            ui.label(
-                                RichText::new(
-                                    "ACTUAL REWRITE · recorded corresponding branch tips",
-                                )
-                                .small()
-                                .strong()
-                                .color(Color32::from_rgb(132, 199, 190)),
+                    Ok(preview) => {
+                        ui.label(RichText::new(format!("{} exact replacement(s) · hover removed lines for scanner evidence", preview.replacements)).small().weak());
+                        if !self.file_reveal
+                            && known_values.iter().any(|value| {
+                                value.contains(['\n', '\r'])
+                                    && (preview.original.contains(value)
+                                        || preview.rewritten.contains(value))
+                            })
+                        {
+                            ui.colored_label(Color32::YELLOW, "A known multiline value occurs in this file; reveal it to inspect the content.");
+                        } else {
+                            super::diff::render_diff(
+                                ui,
+                                &mut self.diff_cache,
+                                "preview_diff",
+                                &finding.file,
+                                &preview.original,
+                                &preview.rewritten,
+                                known_values,
+                                self.file_reveal,
+                                self.file_side_by_side,
+                                &reported,
                             );
-                            if ui.button("Show proposed preview").clicked() {
-                                show_preview = true;
-                            }
-                            if !self.file_reveal
-                                && known_values.iter().any(|value| {
-                                    value.contains(['\n', '\r'])
-                                        && (comparison.original.contains(value)
-                                            || comparison.rewritten.contains(value))
-                                })
-                            {
-                                ui.colored_label(Color32::YELLOW, "A known multiline value occurs in this file; reveal it to inspect the comparison.");
-                            } else {
-                                super::diff::render_diff(
-                                    ui,
-                                    &mut self.diff_cache,
-                                    "actual_diff",
-                                    &finding.file,
-                                    &comparison.original,
-                                    &comparison.rewritten,
-                                    known_values,
-                                    self.file_reveal,
-                                    self.file_side_by_side,
-                                    &reported,
-                                );
-                            }
                         }
-                    } else {
-                        if let Some((comparison_index, Err(error))) = &self.file_comparison {
-                            if comparison_index == index {
-                                ui.colored_label(
-                                    Color32::YELLOW,
-                                    mask_known_values(error, known_values),
-                                );
-                            }
-                        }
-                        super::diff::render_diff(
-                            ui,
-                            &mut self.diff_cache,
-                            "preview_diff",
-                            &finding.file,
-                            &preview.original,
-                            &preview.rewritten,
-                            known_values,
-                            self.file_reveal,
-                            self.file_side_by_side,
-                            &reported,
-                        );
                     }
                 }
             }
@@ -298,19 +276,14 @@ impl App {
         if show_preview {
             self.file_comparison = None;
         }
-        if let Some((index, repo, original, rewritten_ref, path)) = comparison_request {
+        if let Some((index, repo, refs, commits, original, path)) = comparison_request {
             self.file_comparison = None;
-            self.task(move || ResultMessage::FileComparison(index, (|| {
-                let refs = vec![rewritten_ref.name.clone()];
-                let check = || -> Result<(), String> {
-                    if sherlock_git::snapshot_refs(&repo, &refs)?[0].tip != rewritten_ref.tip { return Err("The rewritten branch changed since preparation; comparison is unavailable.".into()); }
-                    Ok(())
-                };
-                check()?;
-                let result = sherlock_git::compare_files(&repo, &original, &rewritten_ref.tip, &path)?;
-                check()?;
-                Ok(result)
-            })()));
+            self.task(move || {
+                ResultMessage::FileComparison(
+                    index,
+                    sherlock_git::compare_recorded_files(&repo, &refs, &commits, &original, &path),
+                )
+            });
         }
     }
 }

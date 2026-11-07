@@ -28,6 +28,7 @@ fn rewrites_merge_and_shared_ancestry_without_modifying_refs() {
     fs::write(p.join("binary.dat"), b"\0one\ntwo\0").unwrap();
     git(p, &["add", "."]);
     git(p, &["commit", "-qm", "root"]);
+    let root = git(p, &["rev-parse", "HEAD"]);
     git(p, &["checkout", "-qb", "feature"]);
     fs::write(p.join("feature"), "feature").unwrap();
     git(p, &["add", "."]);
@@ -37,15 +38,27 @@ fn rewrites_merge_and_shared_ancestry_without_modifying_refs() {
     fs::write(p.join("main"), "main").unwrap();
     git(p, &["add", "."]);
     git(p, &["commit", "-qm", "main"]);
+    let main = git(p, &["rev-parse", "HEAD"]);
     git(p, &["merge", "--no-ff", "-qm", "merge", "feature"]);
     let merge = git(p, &["rev-parse", "HEAD"]);
-    let rewritten = sherlock_rewrite::redact(
+    let result = sherlock_rewrite::redact_with_mapping(
         p,
         &[merge.clone(), feature.clone()],
         b"one\ntwo",
         b"[REDACTED]",
     )
     .unwrap();
+    assert_eq!(result.commits.len(), 4);
+    let rewritten = &result.tips;
+    assert_eq!(result.commits[&merge], rewritten[0]);
+    assert_eq!(result.commits[&feature], rewritten[1]);
+    let parents = git(p, &["rev-list", "--parents", "-n", "1", &rewritten[0]]);
+    assert_eq!(
+        parents.split_whitespace().nth(1),
+        Some(result.commits[&main].as_str())
+    );
+    let feature_parent = git(p, &["rev-parse", &format!("{}^", rewritten[1])]);
+    assert_eq!(feature_parent, result.commits[&root]);
     assert_ne!(merge, rewritten[0]);
     assert_eq!(
         git(p, &["show", &format!("{}:secret.txt", rewritten[0])]),

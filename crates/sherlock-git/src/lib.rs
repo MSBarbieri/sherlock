@@ -10,7 +10,9 @@ pub use history::{
 };
 pub use locations::{exact_history_locations, ExactLocation};
 pub use observation::{repository_snapshot, RefState, RepositorySnapshot, WorktreeState};
-pub use preview::{compare_files, preview_file, FileComparison, FilePreview};
+pub use preview::{
+    compare_files, compare_recorded_files, preview_file, FileComparison, FilePreview,
+};
 pub use verification::{verify_exact_values, VerifiedRef};
 
 use sherlock_domain::Finding;
@@ -157,6 +159,21 @@ pub fn rewrite_related_at(
     findings: &[Finding],
     snapshot: &[RefSnapshot],
 ) -> Result<String, String> {
+    Ok(rewrite_related_with_mapping(repo, destination, findings, snapshot)?.status)
+}
+
+pub struct PreparedHistory {
+    pub status: String,
+    pub commits: std::collections::HashMap<String, String>,
+    pub refs: Vec<RefSnapshot>,
+}
+
+pub fn rewrite_related_with_mapping(
+    repo: &Path,
+    destination: &Path,
+    findings: &[Finding],
+    snapshot: &[RefSnapshot],
+) -> Result<PreparedHistory, String> {
     if run("git", &["rev-parse", "--is-shallow-repository"], Some(repo))?.trim() == "true" {
         return Err("This repository has incomplete shallow history; obtain complete history before preparing a rewrite.".into());
     }
@@ -247,8 +264,13 @@ pub fn rewrite_related_at(
         tips.push(oid.trim().to_owned());
         new_refs.push(format!("refs/heads/sherlock/redacted-{}", i + 1));
     }
-    let rewritten =
-        sherlock_rewrite::redact(destination, &tips, finding.secret.as_bytes(), b"[REDACTED]")?;
+    let result = sherlock_rewrite::redact_with_mapping(
+        destination,
+        &tips,
+        finding.secret.as_bytes(),
+        b"[REDACTED]",
+    )?;
+    let rewritten = result.tips;
     // Publish all new refs in one transaction, only after every object was written.
     use std::io::Write;
     use std::process::Stdio;
@@ -291,7 +313,12 @@ pub fn rewrite_related_at(
     } else {
         format!("\nUnchanged selected refs (no supported replacement was made): {}. These branches may still contain the value.\n", unchanged.join(", "))
     };
-    Ok(format!("Prepared in {}:\n{mapping}\n{note}\nOriginal refs in this mirror still contain the secret. Verify the new branches before sharing or pushing.", destination.display()))
+    let output_refs = new_refs
+        .into_iter()
+        .zip(rewritten)
+        .map(|(name, tip)| RefSnapshot { name, tip })
+        .collect();
+    Ok(PreparedHistory { status: format!("Prepared in {}:\n{mapping}\n{note}\nOriginal refs in this mirror still contain the secret. Verify the new branches before sharing or pushing.", destination.display()), commits: result.commits, refs: output_refs })
 }
 
 pub fn suggested_destination(repo: &Path) -> PathBuf {
