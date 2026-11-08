@@ -59,6 +59,7 @@ impl App {
                                 self.automatic_scan_pending || self.monitor.error.is_some();
                             self.branches.clear();
                             self.checked.clear();
+                            self.branch_load_attempted = false;
                             self.history_output = None;
                             self.rewritten_history = None;
                             self.file_preview = None;
@@ -132,8 +133,36 @@ impl App {
                             self.branch_workspaces = workspaces;
                             self.status = format!("Found {} containing refs.", b.len());
                             self.branch_snapshot_stale = false;
-                            self.checked = vec![true; b.len()];
+                            let previous: std::collections::HashMap<_, _> = self
+                                .branches
+                                .iter()
+                                .zip(&self.checked)
+                                .map(|(branch, checked)| (branch.name.clone(), *checked))
+                                .collect();
+                            self.checked = b
+                                .iter()
+                                .map(|branch| previous.get(&branch.name).copied().unwrap_or(true))
+                                .collect();
                             self.branches = b;
+                            if self.history_reference.as_ref().is_none_or(|name| {
+                                !self.branches.iter().any(|branch| &branch.name == name)
+                            }) {
+                                self.history_reference =
+                                    self.branches.first().map(|branch| branch.name.clone());
+                            }
+                            if self.branches_open && self.history_reference.is_some() {
+                                if let Some(selected) = self.selected {
+                                    let related = self
+                                        .linked_groups
+                                        .iter()
+                                        .find(|group| group.contains(&selected))
+                                        .cloned()
+                                        .unwrap_or_else(|| vec![selected]);
+                                    self.history_selected_commit = None;
+                                    self.history_limit = 500;
+                                    self.load_history(&related);
+                                }
+                            }
                         }
                         ResultMessage::Rewrite(Ok((prepared, status))) => {
                             self.prepared = Some(prepared.clone());
@@ -221,6 +250,7 @@ impl App {
                             });
                         }
                         ResultMessage::LinkGroups(Ok((groups, edges))) => {
+                            self.branch_load_attempted = false;
                             self.branches.clear();
                             self.checked.clear();
                             self.branch_workspaces.clear();

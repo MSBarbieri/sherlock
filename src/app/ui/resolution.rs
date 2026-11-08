@@ -110,10 +110,7 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.inspection_open = false;
-                    self.links_open = false;
-                    self.branches_open = true;
-                    self.file_reveal = false;
+                    self.open_affected_branches();
                 }
             });
         });
@@ -127,9 +124,22 @@ impl App {
                     .cloned()
                     .unwrap_or_else(|| vec![index]);
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.heading("Affected branches");
-                        self.render_branch_selection(ui, &finding, &related, busy, known_values);
+                    ui.columns(2, |columns| {
+                        columns[0].heading("Affected branches");
+                        self.render_branch_selection(
+                            &mut columns[0],
+                            &finding,
+                            &related,
+                            busy,
+                            known_values,
+                        );
+                        self.render_branch_history(
+                            &mut columns[1],
+                            &finding,
+                            &related,
+                            busy || self.receiver.is_some(),
+                            known_values,
+                        );
                     });
                 });
             }
@@ -280,9 +290,10 @@ impl App {
                                 known_values,
                                 &mut select_related,
                             );
+                            self.render_overview_branches(ui, index, busy, known_values);
                             if ui
                                 .add_enabled(
-                                    !busy,
+                                    !busy && self.receiver.is_none(),
                                     egui::Button::new(
                                         RichText::new("Review history and redaction preview →")
                                             .strong(),
@@ -366,6 +377,84 @@ impl App {
             self.selected = Some(index);
             self.rewrite_confirm = false;
             self.inspection_open = false;
+        }
+    }
+
+    fn render_overview_branches(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        busy: bool,
+        known_values: &[String],
+    ) {
+        ui.separator();
+        ui.label(RichText::new("AFFECTED BRANCHES").small().strong());
+        let has_targets = self
+            .findings
+            .iter()
+            .any(|finding| finding.review == Review::Redact && !finding.secret.is_empty());
+        if has_targets
+            && !busy
+            && self.receiver.is_none()
+            && !self.branch_load_attempted
+            && (self.branches.is_empty() || self.branch_snapshot_stale)
+        {
+            self.load_affected_branches();
+        }
+        if !has_targets {
+            ui.weak("Mark a finding Redact to identify affected branches.");
+            return;
+        }
+        if self.receiver.is_some() && self.branch_load_attempted {
+            ui.weak("Loading affected branches…");
+        }
+        if self.branch_snapshot_stale {
+            ui.colored_label(
+                Color32::YELLOW,
+                "Branch information needs to be refreshed before applying.",
+            );
+        }
+        let group_index = self
+            .linked_groups
+            .iter()
+            .position(|group| group.contains(&index));
+        let mut shown = 0;
+        for (i, branch) in self.branches.iter().enumerate() {
+            if !group_index.is_some_and(|group| {
+                self.branch_workspaces
+                    .get(&branch.name)
+                    .is_some_and(|groups| groups.contains(&group))
+            }) {
+                continue;
+            }
+            shown += 1;
+            ui.horizontal(|ui| {
+                ui.add_enabled(
+                    !busy && self.receiver.is_none() && !self.branch_snapshot_stale,
+                    egui::Checkbox::new(
+                        &mut self.checked[i],
+                        mask_known_values(&branch.name, known_values),
+                    ),
+                );
+                ui.weak(if self.checked[i] {
+                    "Included"
+                } else {
+                    "Excluded"
+                });
+            });
+        }
+        if shown == 0 && self.receiver.is_none() {
+            ui.weak("No affected branches are available for values marked Redact in this workspace. Check Activity if loading failed.");
+        }
+        ui.weak("Inclusion applies to this branch across the repository-wide apply plan.");
+        if ui
+            .add_enabled(
+                !busy && self.receiver.is_none(),
+                egui::Button::new("View affected branches and history →"),
+            )
+            .clicked()
+        {
+            self.open_affected_branches();
         }
     }
 
@@ -497,11 +586,7 @@ impl App {
                     if ui.add_enabled(!busy && first_redact.is_some(), egui::Button::new(RichText::new("Apply review →").strong()).fill(Color32::from_rgb(35, 104, 101))).clicked() {
                         self.selected = first_redact;
                         self.review_complete_confirm = false;
-                        self.inspection_open = false;
-                        self.links_open = false;
-                        self.branches_open = true;
-                            self.branches.clear();
-                        self.checked.clear();
+                        self.open_affected_branches();
                         self.history_output = None;
                         self.rewrite_confirm = false;
                         self.file_preview = None;

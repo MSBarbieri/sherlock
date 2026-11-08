@@ -84,10 +84,7 @@ impl App {
             if self.selected.is_none() {
                 self.selected = Some(0);
             }
-            self.page = Page::Resolution;
-            self.inspection_open = false;
-            self.links_open = false;
-            self.branches_open = true;
+            self.open_affected_branches();
             self.rewrite_confirm = false;
         }
         for (branch, selected) in self.branches.iter().zip(&self.checked) {

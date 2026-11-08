@@ -1,67 +1,105 @@
 use super::*;
 
 impl App {
+    pub(in crate::app) fn open_affected_branches(&mut self) {
+        let entering = !self.branches_open || self.page != Page::Resolution;
+        self.page = Page::Resolution;
+        self.inspection_open = false;
+        self.links_open = false;
+        self.branches_open = true;
+        self.file_reveal = false;
+        if entering
+            && self.receiver.is_none()
+            && (self.branches.is_empty() || self.branch_snapshot_stale)
+            && self
+                .findings
+                .iter()
+                .any(|item| item.review == Review::Redact && !item.secret.is_empty())
+        {
+            self.load_affected_branches();
+        } else if entering && self.receiver.is_none() && !self.branches.is_empty() {
+            if self
+                .history_reference
+                .as_ref()
+                .is_none_or(|name| !self.branches.iter().any(|branch| &branch.name == name))
+            {
+                self.history_reference = self.branches.first().map(|branch| branch.name.clone());
+            }
+            if let Some(selected) = self.selected {
+                let related = self
+                    .linked_groups
+                    .iter()
+                    .find(|group| group.contains(&selected))
+                    .cloned()
+                    .unwrap_or_else(|| vec![selected]);
+                self.load_history(&related);
+            }
+        }
+    }
+
+    pub(in crate::app) fn load_affected_branches(&mut self) {
+        self.branch_load_attempted = true;
+        let p = self.repo();
+        let values: std::collections::HashSet<_> = self
+            .findings
+            .iter()
+            .filter(|item| item.review == Review::Redact && !item.secret.is_empty())
+            .map(|item| item.secret.as_str())
+            .collect();
+        let occurrences: Vec<Finding> = self
+            .findings
+            .iter()
+            .filter(|item| values.contains(item.secret.as_str()))
+            .cloned()
+            .collect();
+        let groups: Vec<Vec<Finding>> = self
+            .linked_groups
+            .iter()
+            .map(|group| group.iter().map(|&i| self.findings[i].clone()).collect())
+            .collect();
+        self.history_output = None;
+        self.status = "Checking local and remote-tracking refs…".into();
+        self.task(move || {
+            ResultMessage::Branches((|| {
+                let refs = sherlock_git::branches_for_findings(&p, &occurrences)?;
+                let snapshots = sherlock_git::snapshot_refs(&p, &refs)?;
+                let mut workspaces = std::collections::HashMap::<String, Vec<usize>>::new();
+                for (index, group) in groups.iter().enumerate() {
+                    let eligible: std::collections::HashSet<_> = group
+                        .iter()
+                        .filter(|f| f.review == Review::Redact && !f.secret.is_empty())
+                        .map(|f| f.secret.as_str())
+                        .collect();
+                    let findings: Vec<_> = group
+                        .iter()
+                        .filter(|f| eligible.contains(f.secret.as_str()))
+                        .cloned()
+                        .collect();
+                    if findings.iter().all(|finding| finding.commit.is_empty()) {
+                        continue;
+                    }
+                    for name in sherlock_git::branches_for_findings(&p, &findings)? {
+                        workspaces.entry(name).or_default().push(index);
+                    }
+                }
+                Ok((snapshots, workspaces))
+            })())
+        });
+    }
+
     pub(in crate::app) fn render_branch_selection(
         &mut self,
         ui: &mut egui::Ui,
-        f: &Finding,
+        _f: &Finding,
         related: &[usize],
         busy: bool,
         known_values: &[String],
     ) {
         if ui
-            .add_enabled(!busy, egui::Button::new("Find affected branches"))
+            .add_enabled(!busy, egui::Button::new("Refresh affected branches"))
             .clicked()
         {
-            let p = self.repo();
-            let values: std::collections::HashSet<_> = self
-                .findings
-                .iter()
-                .filter(|item| item.review == Review::Redact && !item.secret.is_empty())
-                .map(|item| item.secret.as_str())
-                .collect();
-            let occurrences: Vec<Finding> = self
-                .findings
-                .iter()
-                .filter(|item| values.contains(item.secret.as_str()))
-                .cloned()
-                .collect();
-            let groups: Vec<Vec<Finding>> = self
-                .linked_groups
-                .iter()
-                .map(|group| group.iter().map(|&i| self.findings[i].clone()).collect())
-                .collect();
-            self.branches.clear();
-            self.branch_workspaces.clear();
-            self.checked.clear();
-            self.history_output = None;
-            self.status = "Checking local and remote-tracking refs…".into();
-            self.task(move || {
-                ResultMessage::Branches((|| {
-                    let refs = sherlock_git::branches_for_findings(&p, &occurrences)?;
-                    let snapshots = sherlock_git::snapshot_refs(&p, &refs)?;
-                    let mut workspaces = std::collections::HashMap::<String, Vec<usize>>::new();
-                    for (index, group) in groups.iter().enumerate() {
-                        let eligible: std::collections::HashSet<_> = group
-                            .iter()
-                            .filter(|f| f.review == Review::Redact && !f.secret.is_empty())
-                            .map(|f| f.secret.as_str())
-                            .collect();
-                        let findings: Vec<_> = group
-                            .iter()
-                            .filter(|f| eligible.contains(f.secret.as_str()))
-                            .cloned()
-                            .collect();
-                        if findings.iter().all(|finding| finding.commit.is_empty()) {
-                            continue;
-                        }
-                        for name in sherlock_git::branches_for_findings(&p, &findings)? {
-                            workspaces.entry(name).or_default().push(index);
-                        }
-                    }
-                    Ok((snapshots, workspaces))
-                })())
-            });
+            self.load_affected_branches();
         }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -69,12 +107,24 @@ impl App {
             ui.label(RichText::new("BRANCHES TO INCLUDE").small().weak());
         });
         ui.label(
-            RichText::new("Select source branches for all values marked Redact.")
+            RichText::new("Check branches to include; click a branch name to inspect its history.")
                 .small()
                 .weak(),
         );
         if self.branches.is_empty() {
-            ui.weak("Choose Find affected branches to load the branch selection.");
+            if busy {
+                ui.weak("Loading affected branches…");
+            } else if !self
+                .findings
+                .iter()
+                .any(|item| item.review == Review::Redact && !item.secret.is_empty())
+            {
+                ui.weak("Mark a finding Redact to find affected branches.");
+            } else {
+                ui.weak(
+                    "No affected branches loaded. Check the activity message or refresh to retry.",
+                );
+            }
         }
         if !self.branches.is_empty() {
             ui.horizontal(|ui| {
@@ -98,19 +148,30 @@ impl App {
                 "Repository refs changed. Refresh affected branches and reload the graph before preparing a rewrite.",
             );
         }
+        let mut focus_branch = None;
         egui::ScrollArea::vertical()
-            .max_height(150.0)
+            .max_height((ui.available_height() - 90.0).max(150.0))
             .show(ui, |ui| {
                 for (i, branch) in self.branches.iter().enumerate() {
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
-                            ui.add_enabled(
-                                !busy,
-                                egui::Checkbox::new(
-                                    &mut self.checked[i],
-                                    mask_known_values(&branch.name, known_values),
-                                ),
-                            );
+                            ui.add_enabled(!busy, egui::Checkbox::new(&mut self.checked[i], ""));
+                            if ui
+                                .add_enabled(
+                                    !busy && !self.branch_snapshot_stale,
+                                    egui::Button::new(mask_known_values(
+                                        &branch.name,
+                                        known_values,
+                                    ))
+                                    .selected(
+                                        self.history_reference.as_deref()
+                                            == Some(branch.name.as_str()),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                focus_branch = Some(branch.name.clone());
+                            }
                             ui.weak(if self.checked[i] {
                                 "Included"
                             } else {
@@ -137,6 +198,12 @@ impl App {
                     });
                 }
             });
+        if let Some(reference) = focus_branch {
+            self.history_reference = Some(reference);
+            self.history_selected_commit = None;
+            self.history_limit = 500;
+            self.load_history(related);
+        }
         if !self.branches.is_empty() {
             let selected_count = self.checked.iter().filter(|checked| **checked).count();
             let excluded_count = self.branches.len() - selected_count;
@@ -154,17 +221,32 @@ impl App {
                 ui.label(RichText::new("Some findings have no commit, so their affected branches could not be identified.").color(Color32::YELLOW));
             }
         }
-        ui.separator();
-        if ui
-            .add_enabled(
-                !busy && !f.secret.is_empty(),
-                egui::Button::new("Review commit history"),
-            )
-            .clicked()
-        {
-            self.history_limit = 500;
-            self.history_selected_commit = None;
-            self.load_history(related);
+    }
+
+    pub(in crate::app) fn render_branch_history(
+        &mut self,
+        ui: &mut egui::Ui,
+        f: &Finding,
+        related: &[usize],
+        busy: bool,
+        known_values: &[String],
+    ) {
+        ui.heading("Commit history");
+        if let Some(reference) = &self.history_reference {
+            ui.label(format!(
+                "Reference branch: {}",
+                mask_known_values(reference, known_values)
+            ));
+            ui.weak("Shows the reference branch and available branches containing its tip, including merge descendants. Git ancestry does not identify squash or rebase merges.");
+        } else {
+            ui.weak(if busy {
+                "Loading branch history…"
+            } else {
+                "Choose a branch to view its history."
+            });
+        }
+        if self.history_output.is_none() && busy {
+            ui.weak("Loading commit history…");
         }
         let mut expand_history = false;
         let mut navigate = None;
@@ -202,15 +284,20 @@ impl App {
                     {
                         expand_history = true;
                     }
+                    let reference = self.branches.iter().find(|branch| {
+                        self.history_reference.as_deref() == Some(branch.name.as_str())
+                    });
+                    let reference_branches = reference.map(std::slice::from_ref).unwrap_or(&[]);
+                    let reference_checked = if reference.is_some() {
+                        &[true][..]
+                    } else {
+                        &[]
+                    };
                     if let Some(commit) = super::super::graph::show(
                         ui,
                         view,
-                        if self.branch_snapshot_stale {
-                            &[]
-                        } else {
-                            &self.branches
-                        },
-                        &self.checked,
+                        reference_branches,
+                        reference_checked,
                         self.history_selected_commit.as_deref(),
                         known_values,
                         busy,
@@ -279,10 +366,6 @@ impl App {
             self.load_history(related);
         }
         if let Some(index) = navigate {
-            if self.findings[index].secret != f.secret {
-                self.branches.clear();
-                self.checked.clear();
-            }
             self.selected = Some(index);
             self.rewrite_confirm = false;
             self.revealed = None;
@@ -309,14 +392,26 @@ impl App {
         let occurrences: Vec<Finding> = related.iter().map(|&i| self.findings[i].clone()).collect();
         let finding_indices = related.to_vec();
         let limit = self.history_limit;
+        let reference = if self.branches_open {
+            self.history_reference.clone()
+        } else {
+            None
+        };
         self.history_output = None;
         self.status = "Loading reported commit history…".into();
         self.task(move || {
             ResultMessage::History((|| {
-                let placed = sherlock_git::secret_history(&repo, &occurrences, &[])?;
                 let mut names = std::collections::BTreeSet::new();
-                for commit in &placed.commits {
-                    names.extend(sherlock_git::branches(&repo, &commit.commit)?);
+                if let Some(reference) = reference {
+                    let snapshots =
+                        sherlock_git::snapshot_refs(&repo, std::slice::from_ref(&reference))?;
+                    names.extend(sherlock_git::branches(&repo, &snapshots[0].tip)?);
+                    names.insert(reference);
+                } else {
+                    let placed = sherlock_git::secret_history(&repo, &occurrences, &[])?;
+                    for commit in &placed.commits {
+                        names.extend(sherlock_git::branches(&repo, &commit.commit)?);
+                    }
                 }
                 let names: Vec<_> = names.into_iter().collect();
                 let history = sherlock_git::secret_history(&repo, &occurrences, &names)?;

@@ -42,13 +42,13 @@ impl App {
                 {
                     Ok(()) => {
                         self.findings[index].review = draft.clone();
-                        self.branches.clear();
-                        self.checked.clear();
+                        self.branch_snapshot_stale = true;
+                        self.branch_load_attempted = false;
                         self.rewrite_confirm = false;
                         self.conflict_acknowledged = false;
                         self.status = "Review decision saved locally.".into();
                         ui.ctx().data_mut(|data| data.remove::<Review>(id));
-                        if draft != Review::Unreviewed {
+                        if self.inspection_open && draft != Review::Unreviewed {
                             let reviews: Vec<Review> =
                                 self.findings.iter().map(|f| f.review.clone()).collect();
                             let next = crate::app::investigation::next_unreviewed(&reviews, index);

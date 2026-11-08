@@ -49,6 +49,7 @@ impl App {
                             self.scan_stale = true;
                             self.branches.clear();
                             self.checked.clear();
+                            self.branch_load_attempted = false;
                             self.history_output = None;
                         }
                         self.monitor.worktree_dirty = snapshot.worktree_dirty;

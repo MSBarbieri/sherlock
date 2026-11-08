@@ -95,6 +95,7 @@ impl App {
                     });
                 }
             });
+        ui.weak("Select findings with the checkboxes to change their review status together, or click a finding to review it individually.");
         if !self.bulk_selected.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("{} selected", self.bulk_selected.len()));
@@ -156,8 +157,8 @@ impl App {
                             .and_then(|store| store.save_many(&self.repo(), &updates))
                         {
                             Ok(result) => {
-                                self.branches.clear();
-                                self.checked.clear();
+                                self.branch_snapshot_stale = true;
+                                self.branch_load_attempted = false;
                                 self.rewrite_confirm = false;
                                 self.conflict_acknowledged = false;
                                 for saved in &result.saved {
