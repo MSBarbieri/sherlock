@@ -94,7 +94,7 @@ pub fn branches(repo: &Path, commit: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// Find refs containing any identified occurrence of the same value.
+/// Find refs containing any identified occurrence among the supplied findings.
 pub fn branches_for_findings(repo: &Path, findings: &[Finding]) -> Result<Vec<String>, String> {
     let mut refs = std::collections::BTreeSet::new();
     let mut found_commit = false;
@@ -142,7 +142,7 @@ pub fn rewrite(
     rewrite_related(repo, destination, std::slice::from_ref(finding), refs)
 }
 
-/// Rewrite selected refs containing any known occurrence of one exact value.
+/// Rewrite selected refs containing any known supplied occurrence.
 pub fn rewrite_related(
     repo: &Path,
     destination: &Path,
@@ -174,6 +174,25 @@ pub fn rewrite_related_with_mapping(
     findings: &[Finding],
     snapshot: &[RefSnapshot],
 ) -> Result<PreparedHistory, String> {
+    rewrite_related_impl(repo, destination, findings, snapshot, false)
+}
+
+/// Create redacted branches in the source repository without moving existing refs.
+pub fn apply_review_locally(
+    repo: &Path,
+    findings: &[Finding],
+    snapshot: &[RefSnapshot],
+) -> Result<PreparedHistory, String> {
+    rewrite_related_impl(repo, repo, findings, snapshot, true)
+}
+
+fn rewrite_related_impl(
+    repo: &Path,
+    destination: &Path,
+    findings: &[Finding],
+    snapshot: &[RefSnapshot],
+    local: bool,
+) -> Result<PreparedHistory, String> {
     if run("git", &["rev-parse", "--is-shallow-repository"], Some(repo))?.trim() == "true" {
         return Err("This repository has incomplete shallow history; obtain complete history before preparing a rewrite.".into());
     }
@@ -184,17 +203,17 @@ pub fn rewrite_related_with_mapping(
             "A selected branch changed; find affected branches again before rewriting.".into(),
         );
     }
-    let finding = findings.first().ok_or("No findings selected.")?;
-    if findings.iter().any(|f| f.secret != finding.secret) {
-        return Err("Findings must have the same detected value.".into());
-    }
+    findings.first().ok_or("No findings selected.")?;
     if refs.is_empty() {
         return Err("No containing branches selected.".into());
     }
-    if finding.secret.is_empty() || finding.secret.as_bytes().contains(&0) {
+    if findings
+        .iter()
+        .any(|f| f.secret.is_empty() || f.secret.as_bytes().contains(&0))
+    {
         return Err("The detected value is empty or binary and cannot be redacted.".into());
     }
-    if destination.exists() {
+    if !local && destination.exists() {
         return Err("Destination already exists; choose a new path.".into());
     }
     let containing = branches_for_findings(repo, findings)?;
@@ -207,13 +226,24 @@ pub fn rewrite_related_with_mapping(
     let dest = destination
         .to_str()
         .ok_or("Destination path is not UTF-8")?;
-    run(
-        "git",
-        &["clone", "--mirror", "--no-local", source, dest],
-        None,
-    )?;
+    if !local {
+        run(
+            "git",
+            &["clone", "--mirror", "--no-local", source, dest],
+            None,
+        )?;
+    }
     let mut tips = Vec::new();
     let mut new_refs = Vec::new();
+    let existing_refs = run(
+        "git",
+        &["for-each-ref", "--format=%(refname)", "refs/heads"],
+        Some(destination),
+    )?;
+    let existing_refs: Vec<&str> = existing_refs.lines().collect();
+    if local && existing_refs.contains(&"refs/heads/sherlock-redacted") {
+        return Err("The branch sherlock-redacted prevents creating branches under sherlock-redacted/. Rename it and try again.".into());
+    }
     for (i, source_ref) in refs.iter().enumerate() {
         let oid = run(
             "git",
@@ -262,14 +292,46 @@ pub fn rewrite_related_with_mapping(
             return Err("A selected branch changed and no longer contains a known finding; refresh and retry.".into());
         }
         tips.push(oid.trim().to_owned());
-        new_refs.push(format!("refs/heads/sherlock/redacted-{}", i + 1));
+        let original = source_ref
+            .strip_prefix("refs/heads/")
+            .or_else(|| source_ref.strip_prefix("refs/remotes/"))
+            .ok_or("Unsupported source ref")?;
+        let mut number = if local { 1 } else { i + 1 };
+        loop {
+            let name = if local {
+                let (first, rest) = original.split_once('/').unwrap_or((original, ""));
+                let first = if number == 1 {
+                    first.to_owned()
+                } else {
+                    format!("{first}-{number}")
+                };
+                if rest.is_empty() {
+                    format!("refs/heads/sherlock-redacted/{first}")
+                } else {
+                    format!("refs/heads/sherlock-redacted/{first}/{rest}")
+                }
+            } else {
+                format!("refs/heads/sherlock/redacted-{number}")
+            };
+            let conflicts = |other: &str| {
+                other == name
+                    || other.starts_with(&format!("{name}/"))
+                    || name.starts_with(&format!("{other}/"))
+            };
+            if !existing_refs.iter().any(|other| conflicts(other))
+                && !new_refs.iter().any(|other: &String| conflicts(other))
+            {
+                new_refs.push(name);
+                break;
+            }
+            number += 1;
+        }
     }
-    let result = sherlock_rewrite::redact_with_mapping(
-        destination,
-        &tips,
-        finding.secret.as_bytes(),
-        b"[REDACTED]",
-    )?;
+    let mut values: Vec<&[u8]> = findings.iter().map(|f| f.secret.as_bytes()).collect();
+    values.sort_unstable();
+    values.dedup();
+    let result =
+        sherlock_rewrite::redact_many_with_mapping(destination, &tips, &values, b"[REDACTED]")?;
     let rewritten = result.tips;
     // Publish all new refs in one transaction, only after every object was written.
     use std::io::Write;
@@ -285,6 +347,12 @@ pub fn rewrite_related_with_mapping(
     {
         let mut input = command.stdin.take().ok_or("Could not open git stdin")?;
         writeln!(input, "start").map_err(|e| e.to_string())?;
+        if local {
+            for entry in snapshot {
+                writeln!(input, "verify {} {}", entry.name, entry.tip)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         for (name, id) in new_refs.iter().zip(&rewritten) {
             writeln!(input, "create {name} {id}").map_err(|e| e.to_string())?;
         }
@@ -318,7 +386,42 @@ pub fn rewrite_related_with_mapping(
         .zip(rewritten)
         .map(|(name, tip)| RefSnapshot { name, tip })
         .collect();
-    Ok(PreparedHistory { status: format!("Prepared in {}:\n{mapping}\n{note}\nOriginal refs in this mirror still contain the secret. Verify the new branches before sharing or pushing.", destination.display()), commits: result.commits, refs: output_refs })
+    let mut state_note = String::new();
+    if local {
+        let git_dir = run("git", &["rev-parse", "--absolute-git-dir"], Some(repo))?;
+        let state_dir = PathBuf::from(git_dir.trim())
+            .join("sherlock")
+            .join("apply-results");
+        let state = snapshot
+            .iter()
+            .zip(&output_refs)
+            .map(|(source, output): (&RefSnapshot, &RefSnapshot)| {
+                format!(
+                    "source {} {}\noutput {} {}\n",
+                    source.name, source.tip, output.name, output.tip
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let recorded = (|| -> Result<PathBuf, String> {
+            std::fs::create_dir_all(&state_dir).map_err(|e| e.to_string())?;
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_nanos();
+            let path = state_dir.join(format!("{stamp}.txt"));
+            std::fs::write(&path, format!("Sherlock apply result v1\n{state}"))
+                .map_err(|e| e.to_string())?;
+            Ok(path)
+        })();
+        state_note = match recorded { Ok(path) => format!("\nApply result: {}", path.display()), Err(error) => format!("\nWarning: branches were created, but the apply result could not be saved: {error}") };
+    }
+    let location = if local {
+        "Created local redacted branches"
+    } else {
+        "Prepared mirror"
+    };
+    Ok(PreparedHistory { status: format!("{location} in {}:\n{mapping}\n{note}{state_note}\nOriginal refs still contain the secret. Verify the new branches before sharing or pushing.", destination.display()), commits: result.commits, refs: output_refs })
 }
 
 pub fn suggested_destination(repo: &Path) -> PathBuf {
@@ -372,6 +475,121 @@ mod tests {
         assert_eq!(redacted, "token=[REDACTED]\n");
         let original = std::fs::read_to_string(repo.join("config.txt")).unwrap();
         assert_eq!(original, "token=example-secret-value\n");
+    }
+    #[test]
+    fn local_apply_redacts_multiple_values_in_one_output_branch() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        run("git", &["init", "-q"], Some(repo)).unwrap();
+        run(
+            "git",
+            &["config", "user.email", "test@example.com"],
+            Some(repo),
+        )
+        .unwrap();
+        run("git", &["config", "user.name", "Test"], Some(repo)).unwrap();
+        std::fs::write(repo.join("config"), "first=secret-one\nsecond=secret-two\n").unwrap();
+        run("git", &["add", "config"], Some(repo)).unwrap();
+        run("git", &["commit", "-qm", "fixture"], Some(repo)).unwrap();
+        let commit = run("git", &["rev-parse", "HEAD"], Some(repo))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let refs = snapshot_refs(repo, &branches(repo, &commit).unwrap()).unwrap();
+        let finding = Finding {
+            scanner: "test",
+            rule: String::new(),
+            file: "config".into(),
+            commit,
+            line: "1".into(),
+            secret: "secret-one".into(),
+            evidence: vec![],
+            review: Review::Redact,
+        };
+        let mut other = finding.clone();
+        other.secret = "secret-two".into();
+        let result = apply_review_locally(repo, &[finding, other], &refs).unwrap();
+        assert_eq!(result.refs.len(), 1);
+        assert_eq!(
+            run(
+                "git",
+                &["show", &format!("{}:config", result.refs[0].name)],
+                Some(repo)
+            )
+            .unwrap(),
+            "first=[REDACTED]\nsecond=[REDACTED]\n"
+        );
+    }
+    #[test]
+    fn local_apply_creates_new_refs_and_records_state_without_moving_original() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        run("git", &["init", "-q"], Some(repo)).unwrap();
+        run(
+            "git",
+            &["config", "user.email", "test@example.com"],
+            Some(repo),
+        )
+        .unwrap();
+        run("git", &["config", "user.name", "Test"], Some(repo)).unwrap();
+        std::fs::write(repo.join("config"), "token=example-secret-value\n").unwrap();
+        run("git", &["add", "config"], Some(repo)).unwrap();
+        run("git", &["commit", "-qm", "fixture"], Some(repo)).unwrap();
+        let commit = run("git", &["rev-parse", "HEAD"], Some(repo))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let names = branches(repo, &commit).unwrap();
+        let refs = snapshot_refs(repo, &names).unwrap();
+        let finding = Finding {
+            scanner: "test",
+            rule: String::new(),
+            file: "config".into(),
+            commit: commit.clone(),
+            line: "1".into(),
+            secret: "example-secret-value".into(),
+            evidence: vec![],
+            review: Review::Redact,
+        };
+        let result = apply_review_locally(repo, &[finding.clone()], &refs).unwrap();
+        let original_name = refs[0].name.strip_prefix("refs/heads/").unwrap();
+        assert_eq!(
+            result.refs[0].name,
+            format!("refs/heads/sherlock-redacted/{original_name}")
+        );
+        let second = apply_review_locally(repo, &[finding], &refs).unwrap();
+        assert_eq!(
+            second.refs[0].name,
+            format!("refs/heads/sherlock-redacted/{original_name}-2")
+        );
+        assert_eq!(
+            run("git", &["rev-parse", "HEAD"], Some(repo))
+                .unwrap()
+                .trim(),
+            commit
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("config")).unwrap(),
+            "token=example-secret-value\n"
+        );
+        assert_eq!(
+            run(
+                "git",
+                &["show", &format!("{}:config", result.refs[0].name)],
+                Some(repo)
+            )
+            .unwrap(),
+            "token=[REDACTED]\n"
+        );
+        let state_dir = repo.join(".git/sherlock/apply-results");
+        let state = std::fs::read_dir(state_dir)
+            .unwrap()
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+            .find(|state| state.contains(&result.refs[0].tip))
+            .unwrap();
+        assert!(state.contains(&commit));
+        assert!(state.contains(&result.refs[0].tip));
+        assert!(!state.contains("example-secret-value"));
     }
     #[test]
     fn rewrites_refs_containing_different_occurrences_together() {

@@ -116,7 +116,8 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Classification:");
                     ui.selectable_value(&mut self.filter, ReviewFilter::All, "All");
-                    ui.selectable_value(&mut self.filter, ReviewFilter::Potential, "Potential secret");
+                    ui.selectable_value(&mut self.filter, ReviewFilter::Potential, "Not reviewed");
+                    ui.selectable_value(&mut self.filter, ReviewFilter::Redact, "Redact");
                     ui.selectable_value(&mut self.filter, ReviewFilter::FalsePositive, "False positive");
                     ui.selectable_value(&mut self.filter, ReviewFilter::AcceptedRisk, "Accepted risk");
                 });
@@ -155,16 +156,17 @@ impl App {
                         let Some(&i) = group.iter().find(|index| visible.contains(index)) else { continue; };
                         let f = &self.findings[i];
                         let potential = group.iter().filter(|&&index| self.findings[index].review == Review::Unreviewed).count();
+                        let redact = group.iter().filter(|&&index| self.findings[index].review == Review::Redact).count();
                         let false_positives = group.iter().filter(|&&index| self.findings[index].review == Review::FalsePositive).count();
                         let accepted = group.iter().filter(|&&index| self.findings[index].review == Review::AcceptedRisk).count();
                         let text = format!(
-                            "{}   ·   {} finding(s)\n{}:{}   ·   {}\n{} potential · {} false positive · {} accepted risk{}",
+                            "{}   ·   {} finding(s)\n{}:{}   ·   {}\n{} not reviewed · {} redact · {} false positive · {} accepted risk{}",
                             mask_known_values(&f.rule, &known_values),
                             group.len(),
                             mask_known_values(&f.file, &known_values),
                             mask_known_values(&f.line, &known_values),
                             mask_known_values(&f.commit, &known_values).chars().take(10).collect::<String>(),
-                            potential, false_positives, accepted,
+                            potential, redact, false_positives, accepted,
                             if f.secret.is_empty() { " · value unavailable" } else { "" }
                         );
                         if ui

@@ -49,22 +49,28 @@ fn oid(repo: &Path, kind: &str, data: &[u8]) -> Result<String, String> {
         Some(data),
     )?)
 }
-fn replace(data: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+fn replace(data: &[u8], needles: &[&[u8]], replacement: &[u8]) -> Vec<u8> {
     let mut result = Vec::with_capacity(data.len());
     let mut pos = 0;
-    while let Some(offset) = data[pos..].windows(needle.len()).position(|w| w == needle) {
-        let end = pos + offset;
-        result.extend_from_slice(&data[pos..end]);
-        result.extend_from_slice(replacement);
-        pos = end + needle.len();
+    while pos < data.len() {
+        if let Some(needle) = needles
+            .iter()
+            .filter(|n| data[pos..].starts_with(n))
+            .max_by_key(|n| n.len())
+        {
+            result.extend_from_slice(replacement);
+            pos += needle.len();
+        } else {
+            result.push(data[pos]);
+            pos += 1;
+        }
     }
-    result.extend_from_slice(&data[pos..]);
     result
 }
 
 struct Rewriter<'a> {
     repo: &'a Path,
-    needle: &'a [u8],
+    needles: &'a [&'a [u8]],
     replacement: &'a [u8],
     trees: HashMap<String, String>,
     blobs: HashMap<String, String>,
@@ -98,7 +104,7 @@ impl Rewriter<'_> {
                         let result = if data.contains(&0) {
                             old.to_owned()
                         } else {
-                            let changed = replace(&data, self.needle, self.replacement);
+                            let changed = replace(&data, self.needles, self.replacement);
                             if changed == data {
                                 old.to_owned()
                             } else {
@@ -200,13 +206,22 @@ pub fn redact_with_mapping(
     needle: &[u8],
     replacement: &[u8],
 ) -> Result<RewriteResult, String> {
-    if needle.is_empty() {
+    redact_many_with_mapping(repo, tips, &[needle], replacement)
+}
+
+pub fn redact_many_with_mapping(
+    repo: &Path,
+    tips: &[String],
+    needles: &[&[u8]],
+    replacement: &[u8],
+) -> Result<RewriteResult, String> {
+    if needles.is_empty() || needles.iter().any(|needle| needle.is_empty()) {
         return Err("Cannot redact an empty value".into());
     }
     if tips.is_empty() {
         return Err("No commit tips supplied".into());
     }
-    if needle.contains(&0) {
+    if needles.iter().any(|needle| needle.contains(&0)) {
         return Err("Binary values cannot be redacted".into());
     }
     for tip in tips {
@@ -219,7 +234,7 @@ pub fn redact_with_mapping(
     let order = text(git(repo, &args, None)?)?;
     let mut rw = Rewriter {
         repo,
-        needle,
+        needles,
         replacement,
         trees: HashMap::new(),
         blobs: HashMap::new(),

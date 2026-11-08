@@ -103,6 +103,23 @@ impl App {
     ) {
         let mut comparison_request = None;
         let mut show_preview = false;
+        if let Some(index) = self.file_preview.as_ref().map(|(index, _)| *index) {
+            let finding = &self.findings[index];
+            if finding.secret != target.secret {
+                ui.colored_label(Color32::YELLOW, "This finding is for a linked value. The preview still targets the current workspace value; select the linked finding in details to preview its value.");
+            }
+            ui.label(format!(
+                "Review finding: {}:{} · {}",
+                mask_known_values(&finding.file, known_values),
+                mask_known_values(&finding.line, known_values),
+                mask_known_values(&finding.commit, known_values)
+                    .chars()
+                    .take(10)
+                    .collect::<String>()
+            ));
+            self.render_review_decision(ui, index, busy);
+            ui.separator();
+        }
         if let Some((index, result)) = &self.file_preview {
             let finding = &self.findings[*index];
             let showing_actual = self
@@ -218,6 +235,7 @@ impl App {
                     self.file_reveal,
                     self.file_side_by_side,
                     &reported,
+                    finding.line.parse().ok(),
                 );
             } else {
                 if let Some((_, Err(error))) =
@@ -242,6 +260,7 @@ impl App {
                             self.file_reveal,
                             self.file_side_by_side,
                             &reported,
+                            finding.line.parse().ok(),
                         );
                     }
                 }

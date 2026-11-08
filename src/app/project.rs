@@ -15,8 +15,13 @@ impl App {
             .ok_or("This repository path is not valid UTF-8.")?
             .to_owned();
         let scanner = self.scanner;
+        let mut recent_projects = std::mem::take(&mut self.recent_projects);
+        recent_projects.retain(|recent| recent != &repo);
+        recent_projects.insert(0, repo.clone());
+        recent_projects.truncate(8);
         *self = Self::default();
         self.scanner = scanner;
+        self.recent_projects = recent_projects;
         self.repo = repo;
         self.destination = sherlock_git::suggested_destination(&root)
             .display()
@@ -63,12 +68,18 @@ mod tests {
         app.scan_completed = true;
         app.destination = "old destination".into();
         assert!(app.open_project(invalid.path()).is_err());
+        assert_eq!(app.recent_projects.len(), 1);
         assert_eq!(
             app.project_root.as_deref(),
             Some(first.path().canonicalize().unwrap().as_path())
         );
         assert_eq!(app.search, "prior project");
         app.open_project(second.path()).unwrap();
+        assert_eq!(app.recent_projects.len(), 2);
+        assert_eq!(
+            app.recent_projects[0],
+            second.path().canonicalize().unwrap().to_str().unwrap()
+        );
         assert_eq!(
             app.project_root.as_deref(),
             Some(second.path().canonicalize().unwrap().as_path())
@@ -76,6 +87,12 @@ mod tests {
         assert!(app.search.is_empty());
         assert!(!app.scan_completed);
         assert_ne!(app.destination, "old destination");
+        app.open_project(first.path()).unwrap();
+        assert_eq!(app.recent_projects.len(), 2);
+        assert_eq!(
+            app.recent_projects[0],
+            first.path().canonicalize().unwrap().to_str().unwrap()
+        );
     }
 
     #[test]

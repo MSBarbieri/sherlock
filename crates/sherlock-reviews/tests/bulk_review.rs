@@ -75,3 +75,17 @@ fn bulk_review_rejects_conflicting_decisions_for_same_identity() {
     store.restore(dir.path(), &mut restored).unwrap();
     assert_eq!(restored[0].review, Review::AcceptedRisk);
 }
+
+#[test]
+fn redact_decision_is_persisted_per_finding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ReviewStore::at(tmp.path().join("reviews.json"));
+    let mut first = finding("1");
+    let second = finding("2");
+    first.review = Review::Redact;
+    store.save(tmp.path(), &first).unwrap();
+    let mut restored = vec![finding("1"), second];
+    store.restore(tmp.path(), &mut restored).unwrap();
+    assert_eq!(restored[0].review, Review::Redact);
+    assert_eq!(restored[1].review, Review::Unreviewed);
+}

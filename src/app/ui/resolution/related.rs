@@ -75,6 +75,13 @@ impl App {
                                 self.bulk_selected.remove(&related_index);
                             }
                             self.bulk_confirm = false;
+                            let mut reviews = self
+                                .bulk_selected
+                                .iter()
+                                .map(|&i| self.findings[i].review.clone());
+                            self.bulk_review = reviews
+                                .next()
+                                .filter(|first| reviews.all(|review| review == *first));
                         }
                         if ui
                             .add_enabled(
@@ -93,21 +100,26 @@ impl App {
                 ui.label(format!("{} selected", self.bulk_selected.len()));
                 let before = self.bulk_review.clone();
                 egui::ComboBox::from_id_salt("bulk_review")
-                    .selected_text(self.bulk_review.label())
+                    .selected_text(
+                        self.bulk_review
+                            .as_ref()
+                            .map_or("Mixed decisions", Review::label),
+                    )
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
                             &mut self.bulk_review,
-                            Review::Unreviewed,
-                            "Potential secret",
+                            Some(Review::Unreviewed),
+                            "Not reviewed",
                         );
+                        ui.selectable_value(&mut self.bulk_review, Some(Review::Redact), "Redact");
                         ui.selectable_value(
                             &mut self.bulk_review,
-                            Review::FalsePositive,
+                            Some(Review::FalsePositive),
                             "False positive",
                         );
                         ui.selectable_value(
                             &mut self.bulk_review,
-                            Review::AcceptedRisk,
+                            Some(Review::AcceptedRisk),
                             "Accepted risk",
                         );
                     });
@@ -115,14 +127,17 @@ impl App {
                     self.bulk_confirm = false;
                 }
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Review selection…"))
+                    .add_enabled(
+                        !busy && self.bulk_review.is_some(),
+                        egui::Button::new("Review selection…"),
+                    )
                     .clicked()
                 {
                     self.bulk_confirm = true;
                 }
             });
             if self.bulk_confirm {
-                ui.label(format!("Apply '{}' to {} selected findings? Findings without complete identity will be skipped.", self.bulk_review.label(), self.bulk_selected.len()));
+                ui.label(format!("Apply '{}' to {} selected findings? Findings without complete identity will be skipped.", self.bulk_review.as_ref().unwrap().label(), self.bulk_selected.len()));
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(!busy, egui::Button::new("Confirm review"))
@@ -133,7 +148,7 @@ impl App {
                             .iter()
                             .map(|&i| {
                                 let mut finding = self.findings[i].clone();
-                                finding.review = self.bulk_review.clone();
+                                finding.review = self.bulk_review.clone().unwrap();
                                 finding
                             })
                             .collect();
@@ -141,9 +156,21 @@ impl App {
                             .and_then(|store| store.save_many(&self.repo(), &updates))
                         {
                             Ok(result) => {
+                                self.branches.clear();
+                                self.checked.clear();
+                                self.rewrite_confirm = false;
+                                self.conflict_acknowledged = false;
                                 for saved in &result.saved {
                                     self.findings[selected[*saved]].review =
-                                        self.bulk_review.clone();
+                                        self.bulk_review.clone().unwrap();
+                                }
+                                if !self.findings.is_empty()
+                                    && self
+                                        .findings
+                                        .iter()
+                                        .all(|finding| finding.review != Review::Unreviewed)
+                                {
+                                    self.review_complete_confirm = true;
                                 }
                                 let failure = result
                                     .rejected

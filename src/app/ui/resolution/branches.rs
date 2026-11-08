@@ -14,23 +14,147 @@ impl App {
             .clicked()
         {
             let p = self.repo();
+            let values: std::collections::HashSet<_> = self
+                .findings
+                .iter()
+                .filter(|item| item.review == Review::Redact && !item.secret.is_empty())
+                .map(|item| item.secret.as_str())
+                .collect();
             let occurrences: Vec<Finding> = self
                 .findings
                 .iter()
-                .filter(|item| !f.secret.is_empty() && item.secret == f.secret)
+                .filter(|item| values.contains(item.secret.as_str()))
                 .cloned()
                 .collect();
+            let groups: Vec<Vec<Finding>> = self
+                .linked_groups
+                .iter()
+                .map(|group| group.iter().map(|&i| self.findings[i].clone()).collect())
+                .collect();
             self.branches.clear();
+            self.branch_workspaces.clear();
             self.checked.clear();
             self.history_output = None;
             self.status = "Checking local and remote-tracking refs…".into();
             self.task(move || {
-                ResultMessage::Branches(
-                    sherlock_git::branches_for_findings(&p, &occurrences)
-                        .and_then(|refs| sherlock_git::snapshot_refs(&p, &refs)),
-                )
+                ResultMessage::Branches((|| {
+                    let refs = sherlock_git::branches_for_findings(&p, &occurrences)?;
+                    let snapshots = sherlock_git::snapshot_refs(&p, &refs)?;
+                    let mut workspaces = std::collections::HashMap::<String, Vec<usize>>::new();
+                    for (index, group) in groups.iter().enumerate() {
+                        let eligible: std::collections::HashSet<_> = group
+                            .iter()
+                            .filter(|f| f.review == Review::Redact && !f.secret.is_empty())
+                            .map(|f| f.secret.as_str())
+                            .collect();
+                        let findings: Vec<_> = group
+                            .iter()
+                            .filter(|f| eligible.contains(f.secret.as_str()))
+                            .cloned()
+                            .collect();
+                        if findings.iter().all(|finding| finding.commit.is_empty()) {
+                            continue;
+                        }
+                        for name in sherlock_git::branches_for_findings(&p, &findings)? {
+                            workspaces.entry(name).or_default().push(index);
+                        }
+                    }
+                    Ok((snapshots, workspaces))
+                })())
             });
         }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            crate::app::ui::icons::show(ui, crate::app::ui::icons::Icon::Branch);
+            ui.label(RichText::new("BRANCHES TO INCLUDE").small().weak());
+        });
+        ui.label(
+            RichText::new("Select source branches for all values marked Redact.")
+                .small()
+                .weak(),
+        );
+        if self.branches.is_empty() {
+            ui.weak("Choose Find affected branches to load the branch selection.");
+        }
+        if !self.branches.is_empty() {
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Select all branches"))
+                    .clicked()
+                {
+                    self.checked.fill(true);
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Clear selection"))
+                    .clicked()
+                {
+                    self.checked.fill(false);
+                }
+            });
+        }
+        if self.branch_snapshot_stale {
+            ui.colored_label(
+                Color32::YELLOW,
+                "Repository refs changed. Refresh affected branches and reload the graph before preparing a rewrite.",
+            );
+        }
+        egui::ScrollArea::vertical()
+            .max_height(150.0)
+            .show(ui, |ui| {
+                for (i, branch) in self.branches.iter().enumerate() {
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.add_enabled(
+                                !busy,
+                                egui::Checkbox::new(
+                                    &mut self.checked[i],
+                                    mask_known_values(&branch.name, known_values),
+                                ),
+                            );
+                            ui.weak(if self.checked[i] {
+                                "Included"
+                            } else {
+                                "Excluded"
+                            });
+                        });
+                        if let Some(groups) = self.branch_workspaces.get(&branch.name) {
+                            for group in groups {
+                                if let Some(finding) = self
+                                    .linked_groups
+                                    .get(*group)
+                                    .and_then(|g| g.first())
+                                    .and_then(|i| self.findings.get(*i))
+                                {
+                                    ui.small(format!(
+                                        "Workspace: {} · {}:{}",
+                                        mask_known_values(&finding.rule, known_values),
+                                        mask_known_values(&finding.file, known_values),
+                                        mask_known_values(&finding.line, known_values)
+                                    ));
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        if !self.branches.is_empty() {
+            let selected_count = self.checked.iter().filter(|checked| **checked).count();
+            let excluded_count = self.branches.len() - selected_count;
+            ui.label(format!(
+                "{selected_count} selected · {excluded_count} excluded"
+            ));
+            if excluded_count > 0 {
+                ui.label(RichText::new("Excluded refs will not get redacted branches and may still contain secrets.").color(Color32::YELLOW));
+            }
+            if self
+                .findings
+                .iter()
+                .any(|item| item.review == Review::Redact && item.commit.is_empty())
+            {
+                ui.label(RichText::new("Some findings have no commit, so their affected branches could not be identified.").color(Color32::YELLOW));
+            }
+        }
+        ui.separator();
         if ui
             .add_enabled(
                 !busy && !f.secret.is_empty(),
@@ -160,6 +284,7 @@ impl App {
                 self.checked.clear();
             }
             self.selected = Some(index);
+            self.rewrite_confirm = false;
             self.revealed = None;
             self.file_preview = None;
             self.file_comparison = None;
@@ -177,66 +302,6 @@ impl App {
                     ),
                 )
             });
-        }
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            crate::app::ui::icons::show(ui, crate::app::ui::icons::Icon::Branch);
-            ui.label(
-                RichText::new("CONTAINING REFS FOR SELECTED VALUE")
-                    .small()
-                    .weak(),
-            );
-        });
-        ui.label(RichText::new("Choose branches to include. The exact current value is replaced throughout their history; commits cannot be selected individually.").small().weak());
-        if !self.branches.is_empty() {
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Select all branches"))
-                    .clicked()
-                {
-                    self.checked.fill(true);
-                }
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Clear selection"))
-                    .clicked()
-                {
-                    self.checked.fill(false);
-                }
-            });
-        }
-        if self.branch_snapshot_stale {
-            ui.colored_label(
-                Color32::YELLOW,
-                "Repository refs changed. Refresh affected branches and reload the graph before preparing a rewrite.",
-            );
-        }
-        egui::ScrollArea::vertical()
-            .max_height(150.0)
-            .show(ui, |ui| {
-                for (i, branch) in self.branches.iter().enumerate() {
-                    ui.add_enabled(
-                        !busy,
-                        egui::Checkbox::new(
-                            &mut self.checked[i],
-                            mask_known_values(&branch.name, &known_values),
-                        ),
-                    );
-                }
-            });
-        if !self.branches.is_empty() {
-            let selected_count = self.checked.iter().filter(|checked| **checked).count();
-            let excluded_count = self.branches.len() - selected_count;
-            ui.label(format!(
-                "{selected_count} selected · {excluded_count} excluded"
-            ));
-            if excluded_count > 0 {
-                ui.label(RichText::new("Excluded refs will not get redacted branches and may still contain this value.").color(Color32::YELLOW));
-            }
-            if self.findings.iter().any(|item| {
-                !f.secret.is_empty() && item.secret == f.secret && item.commit.is_empty()
-            }) {
-                ui.label(RichText::new("Some findings have no commit, so their affected branches could not be identified.").color(Color32::YELLOW));
-            }
         }
     }
     pub(in crate::app) fn load_history(&mut self, related: &[usize]) {

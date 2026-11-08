@@ -10,26 +10,33 @@ pub(super) struct PreparedRewrite {
     pub(super) has_unplaced_findings: bool,
     pub(super) refs: Vec<sherlock_git::RefSnapshot>,
     pub(super) value: String,
+    pub(super) values: Vec<String>,
 }
 
 pub(super) fn check_exact(prepared: &PreparedRewrite) -> Result<String, String> {
-    let results = sherlock_git::verify_exact_values(
-        &prepared.destination,
-        &prepared.refs,
-        &[prepared.value.as_bytes()],
-    )?;
     let mut output =
         String::from("Exact-value check of reachable file blobs (not a scanner or a guarantee):\n");
-    for result in results {
-        let outcome = if result.matching_blobs.is_empty() {
-            "not found".to_owned()
-        } else {
-            format!("found in {} blob(s)", result.matching_blobs.len())
-        };
-        output.push_str(&format!(
-            "{} @ {}: {} commits checked; {}\n",
-            result.name, result.tip, result.commits_checked, outcome
-        ));
+    for (index, value) in prepared.values.iter().enumerate() {
+        let results = sherlock_git::verify_exact_values(
+            &prepared.destination,
+            &prepared.refs,
+            &[value.as_bytes()],
+        )?;
+        for result in results {
+            let outcome = if result.matching_blobs.is_empty() {
+                "not found".to_owned()
+            } else {
+                format!("found in {} blob(s)", result.matching_blobs.len())
+            };
+            output.push_str(&format!(
+                "Value {} · {} @ {}: {} commits checked; {}\n",
+                index + 1,
+                result.name,
+                result.tip,
+                result.commits_checked,
+                outcome
+            ));
+        }
     }
     Ok(output)
 }
@@ -58,7 +65,7 @@ pub(super) fn scan_prepared(
         let exact = report
             .findings
             .iter()
-            .filter(|finding| finding.secret == prepared.value)
+            .filter(|finding| prepared.values.contains(&finding.secret))
             .count();
         output.push_str(&format!(
             "{} @ {}: {} finding(s), {} with the same exact value\n",
@@ -69,11 +76,9 @@ pub(super) fn scan_prepared(
         ));
         for finding in &report.findings {
             let clean = |text: &str| {
-                let masked = if prepared.value.is_empty() {
-                    text.to_owned()
-                } else {
-                    text.replace(&prepared.value, "[MASKED]")
-                };
+                let masked = prepared.values.iter().fold(text.to_owned(), |text, value| {
+                    text.replace(value, "[MASKED]")
+                });
                 if finding.secret.is_empty() {
                     masked
                 } else {
@@ -87,7 +92,7 @@ pub(super) fn scan_prepared(
                 clean(&finding.file),
                 clean(&finding.line),
                 clean(&finding.commit),
-                if finding.secret == prepared.value {
+                if prepared.values.contains(&finding.secret) {
                     " · same value"
                 } else {
                     ""

@@ -5,6 +5,7 @@ use serde_json::Value;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Review {
     Unreviewed,
+    Redact,
     FalsePositive,
     AcceptedRisk,
 }
@@ -12,7 +13,8 @@ pub enum Review {
 impl Review {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Unreviewed => "Potential secret",
+            Self::Unreviewed => "Not reviewed",
+            Self::Redact => "Redact",
             Self::FalsePositive => "False positive",
             Self::AcceptedRisk => "Accepted risk",
         }

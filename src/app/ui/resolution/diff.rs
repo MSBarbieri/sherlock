@@ -123,6 +123,7 @@ pub(super) fn render_diff(
     reveal: bool,
     side_by_side: bool,
     reported_lines: &[usize],
+    focus_line: Option<usize>,
 ) {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     // The loaded strings are immutable until the inspection changes. Avoid
@@ -137,6 +138,7 @@ pub(super) fn render_diff(
         values,
         reveal,
         reported_lines,
+        focus_line,
     )
         .hash(&mut hasher);
     let key = hasher.finish();
@@ -204,8 +206,26 @@ pub(super) fn render_diff(
     };
     let page_count = total.max(1).div_ceil(PAGE_SIZE);
     let page_id = ui.make_persistent_id((id, key, side_by_side, "diff_page"));
+    let target = focus_line
+        .and_then(|line| prepared.rows.iter().position(|row| row.old == Some(line)))
+        .or_else(|| {
+            prepared
+                .rows
+                .iter()
+                .position(|row| row.tag == ChangeTag::Delete)
+        });
+    let default_page = target
+        .and_then(|row| {
+            if side_by_side {
+                prepared.pairs.iter().position(|pair| pair.0 == Some(row))
+            } else {
+                Some(row)
+            }
+        })
+        .unwrap_or(0)
+        / PAGE_SIZE;
     let mut page = ui
-        .data_mut(|data| data.get_temp::<usize>(page_id).unwrap_or(0))
+        .data_mut(|data| data.get_temp::<usize>(page_id).unwrap_or(default_page))
         .min(page_count - 1);
     if page_count > 1 {
         ui.horizontal(|ui| {

@@ -20,9 +20,9 @@ GitButler is the main reference for dense desktop panels, dark surfaces, restrai
 
 ## Existing behavior and constraints
 
-Sherlock currently groups exact values and supports persistent related-value links in its resolution interface. It persists eligible per-finding decisions without writing raw values or scanner reports. A finding with incomplete identifying fields cannot have a persisted review. The current redaction workflow creates a separate mirror retaining original sensitive refs and processes exact values; it is not a guarantee of complete remediation. The UI must accurately communicate those limitations and preserve the source repository.
+Sherlock currently groups exact values and supports persistent related-value links in its resolution interface. It persists eligible per-finding decisions without writing raw values or scanner reports. A finding with incomplete identifying fields cannot have a persisted review. The apply workflow creates new local `sherlock-redacted/<original-branch>` branches for selected refs while leaving existing branches and the working tree unchanged. The repository retains sensitive original refs and objects. Each apply processes all distinct values with a finding marked Redact and is not a guarantee of complete remediation. A local result records source and output refs and commit IDs; it is not a reconciliation state.
 
-Workspace-oriented navigation, explicit value reveal, and bulk review are available in the investigation interface. Bulk review saves eligible decisions together and reports skipped findings; a storage failure leaves the batch unchanged. The remaining design questions are tracked in the local [design map](../.scratch/sherlock-design/map.md).
+Workspace-oriented navigation, explicit value reveal, and bulk review are available in the investigation interface. Confirming a review saves a decision; it does not redact history. The repository-wide apply plan shows included and excluded refs and conflicting decisions and requires a separate confirmation. Bulk review saves eligible decisions together and reports skipped findings; a storage failure leaves the batch unchanged. The remaining design questions are tracked in the local [design map](../.scratch/sherlock-design/map.md).
 
 ## References
 

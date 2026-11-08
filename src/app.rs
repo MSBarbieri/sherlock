@@ -19,6 +19,7 @@ use investigation::{mask_known_values, workspace_finding_matches, ReviewFilter};
 enum Page {
     Discovery,
     Resolution,
+    Apply,
 }
 
 use rewrite::{check_exact, scan_prepared, PreparedRewrite};
@@ -30,12 +31,18 @@ pub struct App {
     logo_dark: Option<egui::TextureHandle>,
     project_root: Option<PathBuf>,
     project_input: String,
+    recent_projects: Vec<String>,
     automatic_scan_pending: bool,
     scan_target: Option<PathBuf>,
     scan_stale: bool,
     monitor: automation::RepositoryMonitor,
     page: Page,
     inspection_open: bool,
+    review_complete_confirm: bool,
+    links_open: bool,
+    branches_open: bool,
+    rewrite_confirm: bool,
+    conflict_acknowledged: bool,
     prepared: Option<PreparedRewrite>,
     verification_output: Option<String>,
     exact_locations: Vec<sherlock_git::ExactLocation>,
@@ -64,9 +71,10 @@ pub struct App {
     selected: Option<usize>,
     revealed: Option<usize>,
     bulk_selected: std::collections::BTreeSet<usize>,
-    bulk_review: Review,
+    bulk_review: Option<Review>,
     bulk_confirm: bool,
     branches: Vec<sherlock_git::RefSnapshot>,
+    branch_workspaces: std::collections::HashMap<String, Vec<usize>>,
     branch_snapshot_stale: bool,
     checked: Vec<bool>,
     status: String,
@@ -89,12 +97,18 @@ impl Default for App {
             logo_dark: None,
             project_root: None,
             project_input: String::new(),
+            recent_projects: Vec::new(),
             automatic_scan_pending: false,
             scan_target: None,
             scan_stale: true,
             monitor: Default::default(),
             page: Page::Discovery,
             inspection_open: false,
+            review_complete_confirm: false,
+            links_open: false,
+            branches_open: false,
+            rewrite_confirm: false,
+            conflict_acknowledged: false,
             prepared: None,
             verification_output: None,
             exact_locations: Vec::new(),
@@ -123,9 +137,10 @@ impl Default for App {
             selected: None,
             revealed: None,
             bulk_selected: Default::default(),
-            bulk_review: Review::FalsePositive,
+            bulk_review: None,
             bulk_confirm: false,
             branches: vec![],
+            branch_workspaces: Default::default(),
             branch_snapshot_stale: false,
             checked: vec![],
             status: "Choose a repository to begin.".into(),
@@ -138,6 +153,14 @@ impl Default for App {
     }
 }
 impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut app = Self::default();
+        if let Some(storage) = cc.storage {
+            app.recent_projects = eframe::get_value(storage, "recent_projects").unwrap_or_default();
+            app.recent_projects.truncate(8);
+        }
+        app
+    }
     fn logo(&mut self, ctx: &egui::Context, dark_mode: bool) -> &egui::TextureHandle {
         let texture = if dark_mode {
             &mut self.logo_dark
@@ -176,15 +199,24 @@ impl App {
     }
 }
 impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, "recent_projects", &self.recent_projects);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll_tasks(ctx);
         self.poll_automatic_scan(ctx);
         if self.page != Page::Resolution {
             self.file_reveal = false;
             self.inspection_open = false;
+            self.links_open = false;
+            self.branches_open = false;
             self.file_preview = None;
             self.file_comparison = None;
             self.diff_cache = None;
+        }
+        if self.page == Page::Discovery {
+            self.rewrite_confirm = false;
         }
         let busy = self.receiver.is_some();
         if self.project_root.is_none() {

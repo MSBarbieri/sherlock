@@ -40,7 +40,7 @@ fn main() -> eframe::Result {
         },
         Box::new(|cc| {
             theme::install(&cc.egui_ctx);
-            Ok(Box::new(app::App::default()))
+            Ok(Box::new(app::App::new(cc)))
         }),
     )
 }

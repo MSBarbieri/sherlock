@@ -3,7 +3,7 @@ use super::super::*;
 impl App {
     pub(in crate::app) fn render_project_welcome(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(72.0);
+            ui.add_space(24.0);
             ui.vertical_centered(|ui| {
                 ui.add(
                     egui::Image::new(self.logo(ctx, ui.visuals().dark_mode))
@@ -39,6 +39,27 @@ impl App {
                     if let Err(error) = self.open_project(&path) {
                         self.status = error;
                     }
+                }
+                if !self.recent_projects.is_empty() {
+                    ui.add_space(18.0);
+                    ui.heading("Recent projects");
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(180.0)
+                        .show(ui, |ui| {
+                            for path in self.recent_projects.clone() {
+                                let name = PathBuf::from(&path)
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| path.clone());
+                                if ui.button(name).on_hover_text(&path).clicked() {
+                                    if let Err(error) = self.open_project(&PathBuf::from(&path)) {
+                                        self.status = error;
+                                    }
+                                }
+                                ui.label(RichText::new(&path).weak().small());
+                            }
+                        });
                 }
                 ui.add_space(12.0);
                 ui.label(RichText::new(&self.status).weak());

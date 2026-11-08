@@ -1,22 +1,23 @@
 use super::*;
 
 impl App {
-    pub(super) fn render_rewrite_verification(
+    pub(in crate::app) fn render_rewrite_verification(
         &mut self,
         ui: &mut egui::Ui,
-        f: &Finding,
         busy: bool,
         known_values: &[String],
     ) {
         if let Some(prepared) = self
             .prepared
             .clone()
-            .filter(|prepared| prepared.source == self.repo() && prepared.value == f.secret)
+            .filter(|prepared| prepared.source == self.repo())
         {
             ui.separator();
-            ui.heading("Check rewritten history");
+            ui.heading("Apply result");
+            ui.label("New local branches were created. Existing branches and the working tree were not changed.");
+            ui.weak("The apply result is saved under the repository Git directory in sherlock/apply-results. Check results below describe the recorded output tips.");
             ui.label(mask_known_values(
-                &format!("Mirror: {}", prepared.destination.display()),
+                &format!("Repository: {}", prepared.destination.display()),
                 &known_values,
             ));
             for (source, output) in prepared.source_refs.iter().zip(&prepared.refs) {
@@ -65,11 +66,11 @@ impl App {
                     }
                 }
             }
-            ui.label("Checks the exact detected value in file blobs at the recorded output tips, including binary files. Does not scan commit messages, LFS payloads, submodules, or other refs.");
+            ui.label("Checks every included exact value in file blobs at the recorded output tips, including binary files. Does not scan commit messages, LFS payloads, submodules, or other refs.");
             if ui
                 .add_enabled(
                     !busy,
-                    egui::Button::new("Check exact value in rewritten branches"),
+                    egui::Button::new("Check exact values in rewritten branches"),
                 )
                 .clicked()
             {
@@ -87,6 +88,7 @@ impl App {
             if ui
                 .add_enabled(
                     !busy
+                        && prepared.values.len() == 1
                         && self
                             .verification_output
                             .as_ref()
@@ -145,10 +147,7 @@ impl App {
                 }
                 ui.label(RichText::new("Binary blobs are detectable but are not rewritten by Sherlock. Non-UTF-8 paths are displayed approximately.").small().weak());
                 if ui
-                    .add_enabled(
-                        !busy,
-                        egui::Button::new("Review exact matches in the mirror →"),
-                    )
+                    .add_enabled(!busy, egui::Button::new("Review exact matches →"))
                     .clicked()
                 {
                     let mut findings = Vec::new();
@@ -194,7 +193,7 @@ impl App {
                     self.history_output = None;
                     self.scan_completed = true;
                     self.page = Page::Discovery;
-                    self.status = "Reviewing exact matches in the mirror. Binary blobs are not rewritten and original refs remain sensitive.".into();
+                    self.status = "Reviewing exact matches. Binary blobs are not rewritten and original refs remain sensitive.".into();
                     let repo = self.link_repo.clone().unwrap_or_else(|| self.repo());
                     let values: Vec<String> = self
                         .findings
@@ -242,7 +241,7 @@ impl App {
             });
             if ui
                 .add_enabled(
-                    !busy && exact_ok && self.scanner_used.is_some(),
+                    !busy && prepared.values.len() == 1 && exact_ok && self.scanner_used.is_some(),
                     egui::Button::new("Mark this workspace completed"),
                 )
                 .clicked()
@@ -286,7 +285,7 @@ impl App {
                 let record = sherlock_reviews::links::CompletionRecord {
                             output_tips: prepared.refs.iter().map(|entry| sherlock_reviews::links::CompletionTip { reference: entry.name.clone(), commit: entry.tip.clone() }).collect(),
                             scanners: vec![scanner.label().into()],
-                            checks_summary: format!("Mirror: {}\nSource to output: {mapping}\nExcluded known refs: {}\nUnplaced findings: {}\n{}Scanner: {} distinct finding(s), {exact_matches} with the selected exact value. Only this value received the exact check; linked variants were not covered. Scanner coverage is limited.", sanitize(&prepared.destination.display().to_string()), if excluded.is_empty() { "none" } else { &excluded }, if prepared.has_unplaced_findings { "yes" } else { "none known" }, sanitize(&exact_summary), self.scanner_findings.len()),
+                            checks_summary: format!("Repository: {}\nSource to output: {mapping}\nExcluded known refs: {}\nUnplaced findings: {}\n{}Scanner: {} distinct finding(s), {exact_matches} with the selected exact value. Only this value received the exact check; linked variants were not covered. Scanner coverage is limited.", sanitize(&prepared.destination.display().to_string()), if excluded.is_empty() { "none" } else { &excluded }, if prepared.has_unplaced_findings { "yes" } else { "none known" }, sanitize(&exact_summary), self.scanner_findings.len()),
                         };
                 self.completion_output = None;
                 self.task(move || {
@@ -298,11 +297,14 @@ impl App {
                     )
                 });
             }
-            ui.label(RichText::new("Completion is a developer decision for these output tips. The exact check covers only the selected value, not other linked variants. It does not assert current or global cleanliness.").small().weak());
+            if prepared.values.len() > 1 {
+                ui.weak("Combined results above cover all included values. Workspace completion records are available for single-value applies only.");
+            }
+            ui.label(RichText::new("Completion is a developer decision for these output tips. Checks cover only included values and do not assert current or global cleanliness.").small().weak());
             if !self.scanner_findings.is_empty() {
-                ui.label("Continue with the scanner findings in the new mirror. Its original refs are still sensitive; select branches carefully.");
+                ui.label("Continue with the scanner findings. Original refs are still sensitive; select branches carefully.");
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Review findings in the mirror →"))
+                    .add_enabled(!busy, egui::Button::new("Review findings →"))
                     .clicked()
                 {
                     self.repo = prepared.destination.display().to_string();
@@ -318,7 +320,7 @@ impl App {
                     self.history_output = None;
                     self.scan_completed = true;
                     self.page = Page::Discovery;
-                    self.status = "Reviewing scanner findings from the rewritten branches. Original refs in this mirror remain sensitive.".into();
+                    self.status = "Reviewing scanner findings from the rewritten branches. Original refs remain sensitive.".into();
                     let repo = self.link_repo.clone().unwrap_or_else(|| self.repo());
                     let values: Vec<String> = self
                         .findings

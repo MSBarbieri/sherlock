@@ -4,6 +4,7 @@ use super::*;
 pub(super) enum ReviewFilter {
     All,
     Potential,
+    Redact,
     FalsePositive,
     AcceptedRisk,
 }
@@ -13,10 +14,20 @@ impl ReviewFilter {
         match self {
             Self::All => true,
             Self::Potential => *review == Review::Unreviewed,
+            Self::Redact => *review == Review::Redact,
             Self::FalsePositive => *review == Review::FalsePositive,
             Self::AcceptedRisk => *review == Review::AcceptedRisk,
         }
     }
+}
+
+pub(super) fn next_unreviewed(reviews: &[Review], current: usize) -> Option<usize> {
+    if current >= reviews.len() {
+        return None;
+    }
+    (1..reviews.len())
+        .map(|offset| (current + offset) % reviews.len())
+        .find(|&index| reviews[index] == Review::Unreviewed)
 }
 
 #[cfg(test)]
@@ -90,6 +101,17 @@ fn finding_matches(finding: &Finding, filter: ReviewFilter, search: &str) -> boo
 mod tests {
     use super::*;
     use sherlock_domain::ScannerReport;
+
+    #[test]
+    fn review_moves_to_next_unreviewed_finding_across_workspaces_and_wraps() {
+        let reviews = [Review::Unreviewed, Review::Redact, Review::Unreviewed];
+        assert_eq!(next_unreviewed(&reviews, 0), Some(2));
+        assert_eq!(next_unreviewed(&reviews, 2), Some(0));
+        assert_eq!(
+            next_unreviewed(&[Review::Redact, Review::AcceptedRisk], 0),
+            None
+        );
+    }
 
     #[test]
     fn finding_search_respects_classification_and_excludes_secret_values() {

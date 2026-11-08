@@ -27,7 +27,15 @@ pub(super) enum ResultMessage {
     FileComparison(usize, Result<sherlock_git::FileComparison, String>),
     LinkGroups(Result<LinkData, String>),
     Scan(Result<Vec<Finding>, String>),
-    Branches(Result<Vec<sherlock_git::RefSnapshot>, String>),
+    Branches(
+        Result<
+            (
+                Vec<sherlock_git::RefSnapshot>,
+                std::collections::HashMap<String, Vec<usize>>,
+            ),
+            String,
+        >,
+    ),
     Status(Result<String, String>),
 }
 
@@ -56,14 +64,19 @@ impl App {
                             self.file_preview = None;
                             self.file_comparison = None;
                             self.file_reveal = false;
-                            self.prepared = None;
-                            self.verification_output = None;
-                            self.exact_locations.clear();
-                            self.exact_location_error = None;
-                            self.scanner_output = None;
-                            self.scanner_findings.clear();
-                            self.scanner_used = None;
-                            self.completion_output = None;
+                            if !self.prepared.as_ref().is_some_and(|prepared| {
+                                prepared.source == self.repo()
+                                    && prepared.destination == self.repo()
+                            }) {
+                                self.prepared = None;
+                                self.verification_output = None;
+                                self.exact_locations.clear();
+                                self.exact_location_error = None;
+                                self.scanner_output = None;
+                                self.scanner_findings.clear();
+                                self.scanner_used = None;
+                                self.completion_output = None;
+                            }
                             let selected = self
                                 .selected
                                 .and_then(|index| self.findings.get(index))
@@ -115,7 +128,8 @@ impl App {
                             self.bulk_confirm = false;
                             self.revealed = None;
                         }
-                        ResultMessage::Branches(Ok(b)) => {
+                        ResultMessage::Branches(Ok((b, workspaces))) => {
+                            self.branch_workspaces = workspaces;
                             self.status = format!("Found {} containing refs.", b.len());
                             self.branch_snapshot_stale = false;
                             self.checked = vec![true; b.len()];
@@ -126,13 +140,18 @@ impl App {
                             self.status = format!("{status}\nChecking rewritten branches…");
                             let scanner = self.scanner;
                             self.task(move || {
-                                let registration = sherlock_reviews::links::LinkStore::standard()
-                                    .and_then(|store| {
-                                        store.register_mirror(
-                                            &prepared.source,
-                                            &prepared.destination,
-                                        )
-                                    });
+                                let registration = if prepared.source == prepared.destination {
+                                    Ok(())
+                                } else {
+                                    sherlock_reviews::links::LinkStore::standard().and_then(
+                                        |store| {
+                                            store.register_mirror(
+                                                &prepared.source,
+                                                &prepared.destination,
+                                            )
+                                        },
+                                    )
+                                };
                                 let exact = check_exact(&prepared);
                                 let scanned = scan_prepared(&prepared, scanner);
                                 ResultMessage::AutoChecks(scanner, registration, exact, scanned)
@@ -202,6 +221,10 @@ impl App {
                             });
                         }
                         ResultMessage::LinkGroups(Ok((groups, edges))) => {
+                            self.branches.clear();
+                            self.checked.clear();
+                            self.branch_workspaces.clear();
+                            self.rewrite_confirm = false;
                             self.linked_groups = groups;
                             self.saved_links = edges;
                             self.history_output = None;

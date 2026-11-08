@@ -97,6 +97,7 @@ impl App {
                         .clicked()
                     {
                         self.page = Page::Discovery;
+                        self.links_open = false;
                         self.revealed = None;
                         self.file_reveal = false;
                     }
@@ -111,6 +112,20 @@ impl App {
                         .clicked()
                     {
                         self.page = Page::Resolution;
+                    }
+                    ui.add_space(8.0);
+                    super::icons::show(ui, super::icons::Icon::Branch);
+                    if ui
+                        .add_enabled(
+                            self.scan_completed,
+                            egui::Button::new("Apply").selected(self.page == Page::Apply),
+                        )
+                        .on_hover_text("Repository-wide apply review")
+                        .clicked()
+                    {
+                        self.page = Page::Apply;
+                        self.file_reveal = false;
+                        self.revealed = None;
                     }
                 });
             });
