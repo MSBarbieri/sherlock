@@ -17,7 +17,8 @@ impl App {
             .data_mut(|data| data.get_temp::<Review>(id))
             .unwrap_or_else(|| finding.review.clone());
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("Saved review: {}", finding.review.label()));
+            ui.label("Saved review:");
+            crate::app::ui::visual::review_tag(ui, &finding.review);
             ui.add_enabled_ui(!busy, |ui| {
                 egui::ComboBox::from_id_salt(("finding_review_choice", index))
                     .selected_text(draft.label())
@@ -31,7 +32,8 @@ impl App {
             if ui
                 .add_enabled(
                     !busy && draft != finding.review,
-                    egui::Button::new("Confirm review"),
+                    egui::Button::new(RichText::new("Confirm review").strong())
+                        .fill(Color32::from_rgb(35, 104, 101)),
                 )
                 .clicked()
             {

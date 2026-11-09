@@ -14,12 +14,16 @@ impl App {
         self.bulk_selected
             .retain(|selected| related.contains(selected));
         ui.separator();
-        ui.label(RichText::new("RELATED FINDINGS").small().weak());
+        ui.label(
+            RichText::new(format!("RELATED FINDINGS · {}", related.len()))
+                .small()
+                .strong(),
+        );
         if f.secret.is_empty() {
             ui.label("No usable value was reported; this finding is kept separate.");
         } else {
             ui.label(format!("{} finding(s) in this scan", related.len()));
-            ui.label(RichText::new("Exact values are grouped automatically; linked variants are distinct. Classification and redaction apply to each selected finding or value.").small().weak());
+            ui.label(RichText::new("Exact values are grouped automatically. Classification applies to each finding.").small().weak());
         }
         egui::ScrollArea::vertical()
             .id_salt("related_findings")
@@ -27,21 +31,8 @@ impl App {
             .show(ui, |ui| {
                 for related_index in related.iter().copied() {
                     let item = &self.findings[related_index];
-                    let mut values: Vec<&str> = Vec::new();
-                    for &i in related {
-                        let value = self.findings[i].secret.as_str();
-                        if !value.is_empty() && !values.contains(&value) {
-                            values.push(value);
-                        }
-                    }
-                    let value_label = values
-                        .iter()
-                        .position(|value| *value == item.secret)
-                        .map(|position| format!("Value {} · ", position + 1))
-                        .unwrap_or_default();
                     let location = format!(
-                        "{}{}:{} · {} · {}",
-                        value_label,
+                        "{}:{} · {}",
                         if item.file.is_empty() {
                             "Unknown file".into()
                         } else {
@@ -59,8 +50,7 @@ impl App {
                                 .chars()
                                 .take(10)
                                 .collect()
-                        },
-                        item.review.label()
+                        }
                     );
                     ui.horizontal(|ui| {
                         let mut checked = self.bulk_selected.contains(&related_index);
@@ -86,12 +76,20 @@ impl App {
                         if ui
                             .add_enabled(
                                 !busy,
-                                egui::Button::new(location).selected(related_index == index),
+                                crate::app::ui::visual::selection(
+                                    egui::Button::new(location).wrap().min_size(egui::vec2(
+                                        (ui.available_width() - 120.0).max(80.0),
+                                        30.0,
+                                    )),
+                                    related_index == index,
+                                ),
                             )
+                            .on_hover_text(mask_known_values(&item.commit, known_values))
                             .clicked()
                         {
                             *select_related = Some(related_index);
                         }
+                        crate::app::ui::visual::review_tag(ui, &item.review);
                     });
                 }
             });
@@ -100,30 +98,36 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("{} selected", self.bulk_selected.len()));
                 let before = self.bulk_review.clone();
-                egui::ComboBox::from_id_salt("bulk_review")
-                    .selected_text(
-                        self.bulk_review
-                            .as_ref()
-                            .map_or("Mixed decisions", Review::label),
-                    )
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.bulk_review,
-                            Some(Review::Unreviewed),
-                            "Not reviewed",
-                        );
-                        ui.selectable_value(&mut self.bulk_review, Some(Review::Redact), "Redact");
-                        ui.selectable_value(
-                            &mut self.bulk_review,
-                            Some(Review::FalsePositive),
-                            "False positive",
-                        );
-                        ui.selectable_value(
-                            &mut self.bulk_review,
-                            Some(Review::AcceptedRisk),
-                            "Accepted risk",
-                        );
-                    });
+                ui.add_enabled_ui(!busy, |ui| {
+                    egui::ComboBox::from_id_salt("bulk_review")
+                        .selected_text(
+                            self.bulk_review
+                                .as_ref()
+                                .map_or("Mixed decisions", Review::label),
+                        )
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.bulk_review,
+                                Some(Review::Unreviewed),
+                                "Not reviewed",
+                            );
+                            ui.selectable_value(
+                                &mut self.bulk_review,
+                                Some(Review::Redact),
+                                "Redact",
+                            );
+                            ui.selectable_value(
+                                &mut self.bulk_review,
+                                Some(Review::FalsePositive),
+                                "False positive",
+                            );
+                            ui.selectable_value(
+                                &mut self.bulk_review,
+                                Some(Review::AcceptedRisk),
+                                "Accepted risk",
+                            );
+                        });
+                });
                 if before != self.bulk_review {
                     self.bulk_confirm = false;
                 }
@@ -141,7 +145,11 @@ impl App {
                 ui.label(format!("Apply '{}' to {} selected findings? Findings without complete identity will be skipped.", self.bulk_review.as_ref().unwrap().label(), self.bulk_selected.len()));
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Confirm review"))
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new(RichText::new("Confirm review").strong())
+                                .fill(Color32::from_rgb(35, 104, 101)),
+                        )
                         .clicked()
                     {
                         let selected: Vec<usize> = self.bulk_selected.iter().copied().collect();

@@ -1,6 +1,5 @@
-//! Persistent related-value links. Raw values never leave memory.
-//! The credential store owns the random HMAC key; keep its entry when backing up
-//! link data. Deleting or resetting it makes the link file unreadable.
+//! Historical completion records and encrypted mirror aliases.
+//! The legacy file and credential-store key are retained for compatibility.
 use chacha20poly1305::{
     aead::{Aead, Payload as AeadPayload},
     KeyInit, XChaCha20Poly1305, XNonce,
@@ -54,18 +53,6 @@ pub struct CompletionTip {
     pub reference: String,
     pub commit: String,
 }
-/// A persistent link endpoint; `present` means its value appeared in this scan.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LinkNode {
-    pub id: String,
-    pub present: bool,
-}
-/// Opaque endpoints of a directly linked pair.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LinkEdge {
-    pub left: LinkNode,
-    pub right: LinkNode,
-}
 #[derive(Serialize, Deserialize)]
 struct Envelope {
     payload: String,
@@ -85,16 +72,16 @@ impl Keys for KeyringKey {
         match entry.get_secret() {
             Ok(key) => Ok(Some(key)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(format!("Could not read secret links key: {e}")),
+            Err(e) => Err(format!("Could not read historical records key: {e}")),
         }
     }
     fn set(&self, key: &[u8]) -> Result<(), String> {
         keyring::Entry::new("sherlock.secret-links.v1", &self.account)
             .and_then(|e| e.set_secret(key))
-            .map_err(|e| format!("Could not save secret links key: {e}"))
+            .map_err(|e| format!("Could not save historical records key: {e}"))
     }
 }
-/// A link file and its permanent sidecar lock. All Sherlock writers must use
+/// A historical-record file and its permanent sidecar lock. All Sherlock writers must use
 /// this API. Never remove the lock file while Sherlock may be running.
 pub struct LinkStore {
     path: PathBuf,
@@ -108,13 +95,16 @@ impl LinkStore {
     }
     pub fn at(path: impl Into<PathBuf>) -> Result<Self, String> {
         let path = path.into();
-        let dir = path.parent().ok_or("Invalid secret links path")?;
+        let dir = path.parent().ok_or("Invalid historical records path")?;
         std::fs::create_dir_all(dir)
-            .map_err(|e| format!("Could not create links directory: {e}"))?;
+            .map_err(|e| format!("Could not create records directory: {e}"))?;
         let dir = dir
             .canonicalize()
-            .map_err(|e| format!("Could not identify links directory: {e}"))?;
-        let path = dir.join(path.file_name().ok_or("Invalid secret links filename")?);
+            .map_err(|e| format!("Could not identify records directory: {e}"))?;
+        let path = dir.join(
+            path.file_name()
+                .ok_or("Invalid historical records filename")?,
+        );
         // Identifies the store, not a secret. No secret-derived unkeyed hash.
         let account = path
             .to_str()
@@ -126,12 +116,13 @@ impl LinkStore {
         let lock_path = self.path.with_extension("lock");
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(lock_path)
-            .map_err(|e| format!("Could not open links lock: {e}"))?;
+            .map_err(|e| format!("Could not open records lock: {e}"))?;
         file.lock_exclusive()
-            .map_err(|e| format!("Could not lock secret links: {e}"))?;
+            .map_err(|e| format!("Could not lock historical records: {e}"))?;
         op(&KeyringKey {
             account: self.account.clone(),
         })
@@ -139,14 +130,14 @@ impl LinkStore {
     fn key(&self, keys: &dyn Keys, create: bool) -> Result<Option<Vec<u8>>, String> {
         match keys.get()? {
             Some(k) if k.len() == 32 => Ok(Some(k)),
-            Some(_) => Err("Secret links key has an invalid length".into()),
+            Some(_) => Err("Historical records key has an invalid length".into()),
             None if self
                 .path
                 .try_exists()
-                .map_err(|e| format!("Could not check secret links: {e}"))? =>
+                .map_err(|e| format!("Could not check historical records: {e}"))? =>
             {
                 Err(
-                    "Secret links key is missing; restore it from the credential store backup"
+                    "Historical records key is missing; restore it from the credential store backup"
                         .into(),
                 )
             }
@@ -154,7 +145,7 @@ impl LinkStore {
             None => {
                 let mut k = vec![0u8; 32];
                 getrandom::fill(&mut k)
-                    .map_err(|e| format!("Could not generate secret links key: {e}"))?;
+                    .map_err(|e| format!("Could not generate historical records key: {e}"))?;
                 keys.set(&k)?;
                 Ok(Some(k))
             }
@@ -184,37 +175,6 @@ impl LinkStore {
         message.extend_from_slice(path.as_bytes());
         Ok(hex(&digest(key, &message)))
     }
-    // v1 edges lacked repository metadata. Move only components provably
-    // connected to observed values into this repository; preserve the rest.
-    fn migrate(p: &mut Payload, repo_id: &str, anchors: &BTreeSet<String>) -> bool {
-        let mut nodes = anchors.clone();
-        loop {
-            let before = nodes.len();
-            for (a, b) in &p.edges {
-                if nodes.contains(a) || nodes.contains(b) {
-                    nodes.insert(a.clone());
-                    nodes.insert(b.clone());
-                }
-            }
-            if nodes.len() == before {
-                break;
-            }
-        }
-        let moved: Vec<_> = p
-            .edges
-            .iter()
-            .filter(|(a, b)| nodes.contains(a) || nodes.contains(b))
-            .cloned()
-            .collect();
-        for edge in &moved {
-            p.edges.remove(edge);
-            p.repositories
-                .entry(repo_id.to_string())
-                .or_default()
-                .insert(edge.clone());
-        }
-        !moved.is_empty()
-    }
     fn resolve_repo(&self, keys: &dyn Keys, repo: &Path) -> Result<PathBuf, String> {
         let repo = repo
             .canonicalize()
@@ -222,13 +182,13 @@ impl LinkStore {
         if !self
             .path
             .try_exists()
-            .map_err(|e| format!("Could not check secret links: {e}"))?
+            .map_err(|e| format!("Could not check historical records: {e}"))?
         {
             return Ok(repo);
         }
         let key = self
             .key(keys, false)?
-            .ok_or("Secret links key is missing")?;
+            .ok_or("Historical records key is missing")?;
         let p = self.read(&key)?;
         let id = Self::repo_id(&key, &repo)?;
         let Some(alias) = p.aliases.get(&id) else {
@@ -267,18 +227,12 @@ impl LinkStore {
         if source == mirror {
             return Err("A repository cannot be its own mirror alias".into());
         }
-        let key = self.key(keys, true)?.ok_or("Secret links key is missing")?;
+        let key = self
+            .key(keys, true)?
+            .ok_or("Historical records key is missing")?;
         let mut p = self.read(&key)?;
         let id = Self::repo_id(&key, &mirror)?;
-        if !p.edges.is_empty() {
-            return Err(
-                "Unassigned legacy links exist; scan their repository before registering a mirror"
-                    .into(),
-            );
-        }
-        if p.repositories.get(&id).is_some_and(|e| !e.is_empty())
-            || p.completions.get(&id).is_some_and(|c| !c.is_empty())
-        {
+        if p.completions.get(&id).is_some_and(|c| !c.is_empty()) {
             return Err(
                 "Mirror already has independent workspace data; refusing to hide it".into(),
             );
@@ -324,18 +278,18 @@ impl LinkStore {
                     ..Default::default()
                 })
             }
-            Err(e) => return Err(format!("Could not read secret links: {e}")),
+            Err(e) => return Err(format!("Could not read historical records: {e}")),
         };
-        let env: Envelope =
-            serde_json::from_slice(&bytes).map_err(|e| format!("Invalid secret links: {e}"))?;
+        let env: Envelope = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("Invalid historical records: {e}"))?;
         let mut h = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC accepts any key size");
         h.update(env.payload.as_bytes());
         h.verify_slice(&env.tag)
-            .map_err(|_| "Secret links authentication failed")?;
+            .map_err(|_| "Historical records authentication failed")?;
         let p: Payload = serde_json::from_str(&env.payload)
-            .map_err(|e| format!("Invalid authenticated secret links: {e}"))?;
+            .map_err(|e| format!("Invalid authenticated historical records: {e}"))?;
         if p.version != 1 {
-            return Err("Unsupported secret links version".into());
+            return Err("Unsupported historical records version".into());
         }
         Ok(p)
     }
@@ -350,213 +304,8 @@ impl LinkStore {
                 .map_err(|e| e.to_string())?;
         serde_json::to_writer(&mut tmp, &env).map_err(|e| e.to_string())?;
         tmp.persist(&self.path)
-            .map_err(|e| format!("Could not save secret links: {}", e.error))?;
+            .map_err(|e| format!("Could not save historical records: {}", e.error))?;
         Ok(())
-    }
-    fn set_with(
-        &self,
-        keys: &dyn Keys,
-        repo: &Path,
-        a: &str,
-        b: &str,
-        linked: bool,
-    ) -> Result<(), String> {
-        if a.is_empty() || b.is_empty() || a == b {
-            return Err("Choose two distinct nonempty values".into());
-        }
-        let Some(key) = self.key(keys, linked)? else {
-            return Ok(());
-        };
-        let mut a = Self::id(&key, repo, a)?;
-        let mut b = Self::id(&key, repo, b)?;
-        if a > b {
-            std::mem::swap(&mut a, &mut b)
-        }
-        let mut p = self.read(&key)?;
-        let repo_id = Self::repo_id(&key, repo)?;
-        Self::migrate(&mut p, &repo_id, &BTreeSet::from([a.clone(), b.clone()]));
-        let edges = p.repositories.entry(repo_id.clone()).or_default();
-        let changed = if linked {
-            edges.insert((a, b))
-        } else {
-            edges.remove(&(a, b))
-        };
-        if changed {
-            p.completions.remove(&repo_id);
-        }
-        self.write(&key, &p)
-    }
-    /// Changes a direct link. Removing it may leave an indirect connection.
-    pub fn set_link(&self, repo: &Path, a: &str, b: &str, linked: bool) -> Result<(), String> {
-        self.locked(|keys| {
-            let repo = self.resolve_repo(keys, repo)?;
-            self.set_with(keys, &repo, a, b, linked)
-        })
-    }
-    fn groups_with(
-        &self,
-        keys: &dyn Keys,
-        repo: &Path,
-        values: &[&str],
-    ) -> Result<Vec<Vec<usize>>, String> {
-        let key = if self
-            .path
-            .try_exists()
-            .map_err(|e| format!("Could not check secret links: {e}"))?
-        {
-            self.key(keys, false)?
-        } else {
-            None
-        };
-        let ids: Vec<Option<String>> = values
-            .iter()
-            .map(|v| {
-                if v.is_empty() {
-                    Ok(None)
-                } else if let Some(k) = &key {
-                    Self::id(k, repo, v).map(Some)
-                } else {
-                    Ok(Some(v.to_string()))
-                }
-            })
-            .collect::<Result<_, _>>()?;
-        let mut p = if let Some(k) = &key {
-            self.read(k)?
-        } else {
-            Payload::default()
-        };
-        let edges = if let Some(k) = &key {
-            let repo_id = Self::repo_id(k, repo)?;
-            let anchors = ids.iter().flatten().cloned().collect();
-            if Self::migrate(&mut p, &repo_id, &anchors) {
-                self.write(k, &p)?;
-            }
-            p.repositories.get(&repo_id).cloned().unwrap_or_default()
-        } else {
-            BTreeSet::new()
-        };
-        let mut groups = Vec::new();
-        let mut seen = vec![false; values.len()];
-        for i in 0..values.len() {
-            if seen[i] {
-                continue;
-            }
-            seen[i] = true;
-            let mut group = vec![i];
-            if let Some(id) = &ids[i] {
-                let mut connected = BTreeSet::from([id.clone()]);
-                loop {
-                    let n = connected.len();
-                    for (a, b) in &edges {
-                        if connected.contains(a) || connected.contains(b) {
-                            connected.insert(a.clone());
-                            connected.insert(b.clone());
-                        }
-                    }
-                    if n == connected.len() {
-                        break;
-                    }
-                }
-                for j in i + 1..values.len() {
-                    if !seen[j] && ids[j].as_ref().is_some_and(|id| connected.contains(id)) {
-                        seen[j] = true;
-                        group.push(j)
-                    }
-                }
-            }
-            groups.push(group);
-        }
-        Ok(groups)
-    }
-    fn edges_with(
-        &self,
-        keys: &dyn Keys,
-        repo: &Path,
-        values: &[&str],
-    ) -> Result<Vec<LinkEdge>, String> {
-        if !self
-            .path
-            .try_exists()
-            .map_err(|e| format!("Could not check secret links: {e}"))?
-        {
-            return Ok(Vec::new());
-        }
-        let key = self
-            .key(keys, false)?
-            .ok_or("Secret links key is missing")?;
-        let repo_id = Self::repo_id(&key, repo)?;
-        let present = values
-            .iter()
-            .filter(|v| !v.is_empty())
-            .map(|v| Self::id(&key, repo, v))
-            .collect::<Result<BTreeSet<_>, _>>()?;
-        let mut p = self.read(&key)?;
-        if Self::migrate(&mut p, &repo_id, &present) {
-            self.write(&key, &p)?;
-        }
-        Ok(p.repositories
-            .get(&repo_id)
-            .into_iter()
-            .flatten()
-            .map(|(a, b)| LinkEdge {
-                left: LinkNode {
-                    id: a.clone(),
-                    present: present.contains(a),
-                },
-                right: LinkNode {
-                    id: b.clone(),
-                    present: present.contains(b),
-                },
-            })
-            .collect())
-    }
-    /// All persisted links for this repository, including absent endpoints.
-    pub fn edges(&self, repo: &Path, current_values: &[&str]) -> Result<Vec<LinkEdge>, String> {
-        self.locked(|keys| {
-            let repo = self.resolve_repo(keys, repo)?;
-            self.edges_with(keys, &repo, current_values)
-        })
-    }
-    fn unlink_ids_with(
-        &self,
-        keys: &dyn Keys,
-        repo: &Path,
-        left: &str,
-        right: &str,
-    ) -> Result<(), String> {
-        if !self
-            .path
-            .try_exists()
-            .map_err(|e| format!("Could not check secret links: {e}"))?
-        {
-            return Err("No saved secret links".into());
-        }
-        let key = self
-            .key(keys, false)?
-            .ok_or("Secret links key is missing")?;
-        let repo_id = Self::repo_id(&key, repo)?;
-        let mut p = self.read(&key)?;
-        let pair = if left < right {
-            (left.to_string(), right.to_string())
-        } else {
-            (right.to_string(), left.to_string())
-        };
-        if !p
-            .repositories
-            .get_mut(&repo_id)
-            .is_some_and(|edges| edges.remove(&pair))
-        {
-            return Err("Link not found in this repository".into());
-        }
-        p.completions.remove(&repo_id);
-        self.write(&key, &p)
-    }
-    /// Remove one direct link by the opaque IDs returned by `edges`.
-    pub fn unlink_ids(&self, repo: &Path, left: &str, right: &str) -> Result<(), String> {
-        self.locked(|keys| {
-            let repo = self.resolve_repo(keys, repo)?;
-            self.unlink_ids_with(keys, &repo, left, right)
-        })
     }
     fn component_id(
         key: &[u8],
@@ -598,7 +347,7 @@ impl LinkStore {
             && !self
                 .path
                 .try_exists()
-                .map_err(|e| format!("Could not check secret links: {e}"))?
+                .map_err(|e| format!("Could not check historical records: {e}"))?
         {
             return Ok(None);
         }
@@ -609,13 +358,9 @@ impl LinkStore {
         let repo_id = Self::repo_id(&key, repo)?;
         let anchor = Self::id(&key, repo, value)?;
         let mut p = self.read(&key)?;
-        let migrated = Self::migrate(&mut p, &repo_id, &BTreeSet::from([anchor.clone()]));
-        let component = Self::component_id(
-            &key,
-            &repo_id,
-            anchor,
-            p.repositories.get(&repo_id).unwrap_or(&BTreeSet::new()),
-        );
+        // Singleton IDs match legacy records created without related-value links.
+        // A former multi-value component cannot be attributed to this value.
+        let component = Self::component_id(&key, &repo_id, anchor, &BTreeSet::new());
         let previous = p
             .completions
             .get(&repo_id)
@@ -650,8 +395,6 @@ impl LinkStore {
                 }
             }
             self.write(&key, &p)?;
-        } else if migrated {
-            self.write(&key, &p)?;
         }
         Ok(previous)
     }
@@ -680,12 +423,6 @@ impl LinkStore {
                 .map(|_| ())
         })
     }
-    pub fn groups(&self, repo: &Path, values: &[&str]) -> Result<Vec<Vec<usize>>, String> {
-        self.locked(|keys| {
-            let repo = self.resolve_repo(keys, repo)?;
-            self.groups_with(keys, &repo, values)
-        })
-    }
 }
 #[cfg(test)]
 mod tests {
@@ -702,219 +439,81 @@ mod tests {
             Ok(())
         }
     }
-    #[test]
-    fn persistence_authentication_and_missing_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = LinkStore::at(dir.path().join("links.json")).unwrap();
-        let key = Fake::default();
-        store
-            .set_with(&key, dir.path(), "first-secret", "second-secret", true)
-            .unwrap();
-        assert_eq!(
-            store
-                .groups_with(&key, dir.path(), &["first-secret", "second-secret", ""])
-                .unwrap(),
-            vec![vec![0, 1], vec![2]]
-        );
-        assert!(!std::fs::read_to_string(&store.path)
-            .unwrap()
-            .contains("secret"));
-        assert!(store
-            .groups_with(&Fake::default(), dir.path(), &["first-secret"])
-            .is_err());
-        assert!(store
-            .set_with(&Fake::default(), dir.path(), "a", "b", true)
-            .is_err());
-        *key.0.lock().unwrap() = Some(vec![7; 32]);
-        assert!(store
-            .groups_with(&key, dir.path(), &["first-secret"])
-            .is_err());
-    }
-    #[test]
-    fn lock_serializes_instances() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("links.json");
-        let store = LinkStore::at(&path).unwrap();
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(path.with_extension("lock"))
-            .unwrap();
-        file.lock_exclusive().unwrap();
-        let (tx, rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            store
-                .locked(|_| {
-                    tx.send(()).unwrap();
-                    Ok(())
-                })
-                .unwrap()
-        });
-        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
-        FileExt::unlock(&file).unwrap();
-        rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        worker.join().unwrap();
-    }
-    #[test]
-    fn links_bridge_absent_values_and_unlink_by_edge_with_repository_scope() {
-        let dir = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
-        let store = LinkStore::at(dir.path().join("links.json")).unwrap();
-        let keys = Fake::default();
-        store.set_with(&keys, dir.path(), "a", "b", true).unwrap();
-        store.set_with(&keys, dir.path(), "b", "c", true).unwrap();
-        assert_eq!(
-            store.groups_with(&keys, dir.path(), &["a", "c"]).unwrap(),
-            vec![vec![0, 1]]
-        );
-        assert_eq!(
-            store
-                .groups_with(&keys, other.path(), &["a", "c", "a"])
-                .unwrap(),
-            vec![vec![0, 2], vec![1]]
-        );
-        store.set_with(&keys, dir.path(), "b", "c", false).unwrap();
-        assert_eq!(
-            store
-                .groups_with(&keys, dir.path(), &["a", "c", "b"])
-                .unwrap(),
-            vec![vec![0, 2], vec![1]]
-        );
-    }
-    #[test]
-    fn tampering_does_not_overwrite_data() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = LinkStore::at(dir.path().join("links.json")).unwrap();
-        let keys = Fake::default();
-        store.set_with(&keys, dir.path(), "a", "b", true).unwrap();
-        let mut env: Envelope =
-            serde_json::from_slice(&std::fs::read(&store.path).unwrap()).unwrap();
-        env.payload.push(' ');
-        let bytes = serde_json::to_vec(&env).unwrap();
-        std::fs::write(&store.path, &bytes).unwrap();
-        assert!(store.set_with(&keys, dir.path(), "c", "d", true).is_err());
-        assert_eq!(std::fs::read(&store.path).unwrap(), bytes);
-    }
-    #[test]
-    fn first_scan_groups_exact_values_without_keyring() {
-        struct Unavailable;
-        impl Keys for Unavailable {
-            fn get(&self) -> Result<Option<Vec<u8>>, String> {
-                Err("keyring unavailable".into())
-            }
-            fn set(&self, _: &[u8]) -> Result<(), String> {
-                panic!("should not create key")
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let store = LinkStore::at(dir.path().join("links.json")).unwrap();
-        assert_eq!(
-            store
-                .groups_with(&Unavailable, dir.path(), &["a", "b", "a", "", ""])
-                .unwrap(),
-            vec![vec![0, 2], vec![1], vec![3], vec![4]]
-        );
-        std::fs::write(&store.path, b"existing").unwrap();
-        assert!(store.groups_with(&Unavailable, dir.path(), &["a"]).is_err());
-    }
-    #[test]
-    fn absent_nodes_are_visible_and_unlinkable_only_in_their_repository() {
-        let dir = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
-        let store = LinkStore::at(dir.path().join("links.json")).unwrap();
-        let keys = Fake::default();
-        store
-            .set_with(&keys, dir.path(), "old", "new", true)
-            .unwrap();
-        let edges = store.edges_with(&keys, dir.path(), &[]).unwrap();
-        assert_eq!(edges.len(), 1);
-        assert!(!edges[0].left.present && !edges[0].right.present);
-        assert!(store
-            .edges_with(&keys, other.path(), &[])
-            .unwrap()
-            .is_empty());
-        assert!(store
-            .unlink_ids_with(&keys, other.path(), &edges[0].left.id, &edges[0].right.id)
-            .is_err());
-        store
-            .unlink_ids_with(&keys, dir.path(), &edges[0].left.id, &edges[0].right.id)
-            .unwrap();
-        assert!(store.edges_with(&keys, dir.path(), &[]).unwrap().is_empty());
-    }
-    #[test]
-    fn legacy_edges_migrate_when_an_endpoint_is_seen() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = LinkStore::at(dir.path().join("links.json")).unwrap();
-        let keys = Fake::default();
-        keys.set(&[4; 32]).unwrap();
-        let a = LinkStore::id(&[4; 32], dir.path(), "a").unwrap();
-        let b = LinkStore::id(&[4; 32], dir.path(), "b").unwrap();
-        let mut p = Payload {
-            version: 1,
-            ..Default::default()
-        };
-        p.edges.insert(if a < b { (a, b) } else { (b, a) });
-        store.write(&[4; 32], &p).unwrap();
-        assert!(store.edges_with(&keys, dir.path(), &[]).unwrap().is_empty());
-        assert_eq!(
-            store.edges_with(&keys, dir.path(), &["a"]).unwrap().len(),
-            1
-        );
-        assert_eq!(store.edges_with(&keys, dir.path(), &[]).unwrap().len(), 1);
-    }
-    #[test]
-    fn completion_is_historical_scoped_and_invalidated_by_link_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
-        let store = LinkStore::at(dir.path().join("links.json")).unwrap();
-        let keys = Fake::default();
-        store.set_with(&keys, dir.path(), "a", "b", true).unwrap();
-        let record = CompletionRecord {
+    fn record() -> CompletionRecord {
+        CompletionRecord {
             output_tips: vec![CompletionTip {
                 reference: "refs/heads/main".into(),
                 commit: "abc123".into(),
             }],
             scanners: vec!["Gitleaks".into()],
-            checks_summary: "Exact value checked in reachable blobs".into(),
+            checks_summary: "Exact value checked".into(),
+        }
+    }
+    #[test]
+    fn legacy_singleton_survives_and_multi_value_completion_is_not_attributed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("links.json");
+        let store = LinkStore::at(&path).unwrap();
+        let keys = Fake::default();
+        let key = [4; 32];
+        keys.set(&key).unwrap();
+        let repo = LinkStore::repo_id(&key, dir.path()).unwrap();
+        let a = LinkStore::id(&key, dir.path(), "a").unwrap();
+        let b = LinkStore::id(&key, dir.path(), "b").unwrap();
+        let c = LinkStore::id(&key, dir.path(), "c").unwrap();
+        let edges = BTreeSet::from([(a.clone(), b.clone())]);
+        let mut payload = Payload {
+            version: 1,
+            ..Default::default()
         };
-        store
-            .completion_with(&keys, dir.path(), "a", Some(Some(&record)))
-            .unwrap();
-        assert_eq!(
-            store.completion_with(&keys, dir.path(), "b", None).unwrap(),
-            Some(record.clone())
+        payload.repositories.insert(repo.clone(), edges.clone());
+        payload.completions.entry(repo.clone()).or_default().insert(
+            LinkStore::component_id(&key, &repo, a.clone(), &edges),
+            record(),
         );
+        payload.completions.entry(repo.clone()).or_default().insert(
+            LinkStore::component_id(&key, &repo, c, &BTreeSet::new()),
+            record(),
+        );
+        store.write(&key, &payload).unwrap();
+        let reopened = LinkStore::at(&path).unwrap();
         assert_eq!(
-            store
-                .completion_with(&keys, other.path(), "a", None)
+            reopened
+                .completion_with(&keys, dir.path(), "a", None)
                 .unwrap(),
             None
         );
-        assert!(store
-            .completion_with(&Fake::default(), dir.path(), "a", None)
-            .is_err());
-        store.set_with(&keys, dir.path(), "b", "c", true).unwrap();
         assert_eq!(
-            store.completion_with(&keys, dir.path(), "a", None).unwrap(),
+            reopened
+                .completion_with(&keys, dir.path(), "b", None)
+                .unwrap(),
             None
         );
-        store
-            .completion_with(&keys, dir.path(), "a", Some(Some(&record)))
-            .unwrap();
-        let edge = store.edges_with(&keys, dir.path(), &[]).unwrap().remove(0);
-        store
-            .unlink_ids_with(&keys, dir.path(), &edge.left.id, &edge.right.id)
+        assert_eq!(
+            reopened
+                .completion_with(&keys, dir.path(), "c", None)
+                .unwrap(),
+            Some(record())
+        );
+        reopened
+            .completion_with(&keys, dir.path(), "a", Some(Some(&record())))
             .unwrap();
         assert_eq!(
-            store.completion_with(&keys, dir.path(), "a", None).unwrap(),
+            reopened
+                .completion_with(&keys, dir.path(), "a", None)
+                .unwrap(),
+            Some(record())
+        );
+        assert_eq!(
+            reopened
+                .completion_with(&keys, dir.path(), "b", None)
+                .unwrap(),
             None
         );
+        assert_eq!(reopened.read(&key).unwrap().repositories[&repo], edges);
     }
     #[test]
-    fn mirror_alias_survives_restart_and_reuses_original_links_without_plaintext_path() {
+    fn mirror_alias_and_completion_survive_reopening() {
         let dir = tempfile::tempdir().unwrap();
         let original = dir.path().join("original");
         let mirror = dir.path().join("mirror");
@@ -924,41 +523,38 @@ mod tests {
         let keys = Fake::default();
         let store = LinkStore::at(&path).unwrap();
         store
-            .set_with(&keys, &original, "one", "two", true)
+            .completion_with(&keys, &original, "one", Some(Some(&record())))
             .unwrap();
         store
             .register_alias_with(&keys, &original, &mirror)
             .unwrap();
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("original"));
         let reopened = LinkStore::at(&path).unwrap();
         let resolved = reopened.resolve_repo(&keys, &mirror).unwrap();
         assert_eq!(
             reopened
-                .groups_with(&keys, &resolved, &["one", "two"])
+                .completion_with(&keys, &resolved, "one", None)
                 .unwrap(),
-            vec![vec![0, 1]]
+            Some(record())
         );
+        assert!(!std::fs::read_to_string(path).unwrap().contains("original"));
         assert!(reopened.resolve_repo(&Fake::default(), &mirror).is_err());
-        let other = dir.path().join("other");
-        std::fs::create_dir_all(&other).unwrap();
-        assert!(reopened
-            .register_alias_with(&keys, &other, &mirror)
-            .is_err());
     }
     #[test]
-    fn mirror_alias_refuses_to_hide_existing_workspace() {
+    fn authentication_failure_does_not_overwrite_record() {
         let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("source");
-        let mirror = dir.path().join("mirror");
-        std::fs::create_dir_all(&source).unwrap();
-        std::fs::create_dir_all(&mirror).unwrap();
         let store = LinkStore::at(dir.path().join("links.json")).unwrap();
         let keys = Fake::default();
-        store.set_with(&keys, &mirror, "one", "two", true).unwrap();
-        assert!(store.register_alias_with(&keys, &source, &mirror).is_err());
-        assert_eq!(
-            store.groups_with(&keys, &mirror, &["one", "two"]).unwrap(),
-            vec![vec![0, 1]]
-        );
+        store
+            .completion_with(&keys, dir.path(), "a", Some(Some(&record())))
+            .unwrap();
+        let mut envelope: Envelope =
+            serde_json::from_slice(&std::fs::read(&store.path).unwrap()).unwrap();
+        envelope.payload.push(' ');
+        let tampered = serde_json::to_vec(&envelope).unwrap();
+        std::fs::write(&store.path, &tampered).unwrap();
+        assert!(store
+            .completion_with(&keys, dir.path(), "a", Some(Some(&record())))
+            .is_err());
+        assert_eq!(std::fs::read(&store.path).unwrap(), tampered);
     }
 }

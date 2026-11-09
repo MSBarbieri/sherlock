@@ -5,7 +5,6 @@ impl App {
         let entering = !self.branches_open || self.page != Page::Resolution;
         self.page = Page::Resolution;
         self.inspection_open = false;
-        self.links_open = false;
         self.branches_open = true;
         self.file_reveal = false;
         if entering
@@ -27,7 +26,7 @@ impl App {
             }
             if let Some(selected) = self.selected {
                 let related = self
-                    .linked_groups
+                    .value_groups
                     .iter()
                     .find(|group| group.contains(&selected))
                     .cloned()
@@ -53,7 +52,7 @@ impl App {
             .cloned()
             .collect();
         let groups: Vec<Vec<Finding>> = self
-            .linked_groups
+            .value_groups
             .iter()
             .map(|group| group.iter().map(|&i| self.findings[i].clone()).collect())
             .collect();
@@ -95,22 +94,31 @@ impl App {
         busy: bool,
         known_values: &[String],
     ) {
-        if ui
-            .add_enabled(!busy, egui::Button::new("Refresh affected branches"))
-            .clicked()
-        {
-            self.load_affected_branches();
-        }
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
             crate::app::ui::icons::show(ui, crate::app::ui::icons::Icon::Branch);
-            ui.label(RichText::new("BRANCHES TO INCLUDE").small().weak());
+            ui.label(
+                RichText::new(format!("BRANCHES TO INCLUDE · {}", self.branches.len()))
+                    .small()
+                    .strong(),
+            );
+            ui.add_space(8.0);
+            crate::app::ui::icons::show(ui, crate::app::ui::icons::Icon::Refresh);
+            if ui
+                .add_enabled(!busy, egui::Button::new("Refresh"))
+                .clicked()
+            {
+                self.load_affected_branches();
+            }
         });
         ui.label(
-            RichText::new("Check branches to include; click a branch name to inspect its history.")
-                .small()
-                .weak(),
+            RichText::new(
+                "Select branches to include, and choose a branch to inspect its history.",
+            )
+            .small()
+            .weak(),
         );
+        ui.add_space(4.0);
         if self.branches.is_empty() {
             if busy {
                 ui.weak("Loading affected branches…");
@@ -127,9 +135,9 @@ impl App {
             }
         }
         if !self.branches.is_empty() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Select all branches"))
+                    .add_enabled(!busy, egui::Button::new("Select all"))
                     .clicked()
                 {
                     self.checked.fill(true);
@@ -144,55 +152,84 @@ impl App {
         }
         if self.branch_snapshot_stale {
             ui.colored_label(
-                Color32::YELLOW,
+                ui.visuals().warn_fg_color,
                 "Repository refs changed. Refresh affected branches and reload the graph before preparing a rewrite.",
             );
         }
         let mut focus_branch = None;
         egui::ScrollArea::vertical()
-            .max_height((ui.available_height() - 90.0).max(150.0))
+            .id_salt("affected_branch_list")
+            .auto_shrink([false, true])
+            .max_height((ui.available_height() - 120.0).max(100.0))
             .show(ui, |ui| {
                 for (i, branch) in self.branches.iter().enumerate() {
                     ui.group(|ui| {
+                        ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.add_enabled(!busy, egui::Checkbox::new(&mut self.checked[i], ""));
+                            ui.add_enabled(!busy, egui::Checkbox::new(&mut self.checked[i], ""))
+                                .on_hover_text("Include this branch in the apply plan");
+                            let branch_name = mask_known_values(&branch.name, known_values);
+                            let branch_label = crate::app::ui::visual::shortened(&branch_name, 45);
                             if ui
                                 .add_enabled(
                                     !busy && !self.branch_snapshot_stale,
-                                    egui::Button::new(mask_known_values(
-                                        &branch.name,
-                                        known_values,
-                                    ))
-                                    .selected(
+                                    crate::app::ui::visual::selection(
+                                        egui::Button::new(branch_label)
+                                            .min_size(egui::vec2(ui.available_width(), 0.0)),
                                         self.history_reference.as_deref()
                                             == Some(branch.name.as_str()),
                                     ),
                                 )
+                                .on_hover_text(format!("Inspect history: {branch_name}"))
                                 .clicked()
                             {
                                 focus_branch = Some(branch.name.clone());
                             }
-                            ui.weak(if self.checked[i] {
-                                "Included"
-                            } else {
-                                "Excluded"
-                            });
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            let included = self.checked[i];
+                            crate::app::ui::visual::tag(
+                                ui,
+                                if included { "Included" } else { "Excluded" },
+                                if included {
+                                    Color32::from_rgb(119, 202, 173)
+                                } else {
+                                    ui.visuals().warn_fg_color
+                                },
+                            );
+                            if self.history_reference.as_deref() == Some(branch.name.as_str()) {
+                                ui.label(RichText::new("Viewing history").small().weak());
+                            }
                         });
                         if let Some(groups) = self.branch_workspaces.get(&branch.name) {
-                            for group in groups {
-                                if let Some(finding) = self
-                                    .linked_groups
-                                    .get(*group)
-                                    .and_then(|g| g.first())
-                                    .and_then(|i| self.findings.get(*i))
-                                {
-                                    ui.small(format!(
-                                        "Workspace: {} · {}:{}",
-                                        mask_known_values(&finding.rule, known_values),
-                                        mask_known_values(&finding.file, known_values),
-                                        mask_known_values(&finding.line, known_values)
-                                    ));
-                                }
+                            let labels: Vec<String> = groups
+                                .iter()
+                                .filter_map(|group| {
+                                    self.value_groups
+                                        .get(*group)
+                                        .and_then(|g| g.first())
+                                        .and_then(|i| self.findings.get(*i))
+                                        .map(|finding| {
+                                            format!(
+                                                "{} · {}:{}",
+                                                mask_known_values(&finding.rule, known_values),
+                                                mask_known_values(&finding.file, known_values),
+                                                mask_known_values(&finding.line, known_values)
+                                            )
+                                        })
+                                })
+                                .collect();
+                            if let Some(first) = labels.first() {
+                                ui.label(
+                                    RichText::new(if labels.len() > 1 {
+                                        format!("{}  ·  +{} more", first, labels.len() - 1)
+                                    } else {
+                                        first.clone()
+                                    })
+                                    .small()
+                                    .weak(),
+                                )
+                                .on_hover_text(labels.join("\n"));
                             }
                         }
                     });
@@ -207,18 +244,23 @@ impl App {
         if !self.branches.is_empty() {
             let selected_count = self.checked.iter().filter(|checked| **checked).count();
             let excluded_count = self.branches.len() - selected_count;
-            ui.label(format!(
-                "{selected_count} selected · {excluded_count} excluded"
-            ));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "{selected_count} selected · {excluded_count} excluded"
+                ))
+                .small()
+                .weak(),
+            );
             if excluded_count > 0 {
-                ui.label(RichText::new("Excluded refs will not get redacted branches and may still contain secrets.").color(Color32::YELLOW));
+                ui.label(RichText::new("Excluded refs will not get redacted branches and may still contain secrets.").color(ui.visuals().warn_fg_color));
             }
             if self
                 .findings
                 .iter()
                 .any(|item| item.review == Review::Redact && item.commit.is_empty())
             {
-                ui.label(RichText::new("Some findings have no commit, so their affected branches could not be identified.").color(Color32::YELLOW));
+                ui.label(RichText::new("Some findings have no commit, so their affected branches could not be identified.").color(ui.visuals().warn_fg_color));
             }
         }
     }
@@ -226,15 +268,18 @@ impl App {
     pub(in crate::app) fn render_branch_history(
         &mut self,
         ui: &mut egui::Ui,
-        f: &Finding,
+        _f: &Finding,
         related: &[usize],
         busy: bool,
         known_values: &[String],
     ) {
-        ui.heading("Commit history");
+        ui.horizontal(|ui| {
+            crate::app::ui::icons::show(ui, crate::app::ui::icons::Icon::Commit);
+            ui.heading("Commit history");
+        });
         if let Some(reference) = &self.history_reference {
             ui.label(format!(
-                "Reference branch: {}",
+                "Inspecting: {}",
                 mask_known_values(reference, known_values)
             ));
             ui.weak("Shows the reference branch and available branches containing its tip, including merge descendants. Git ancestry does not identify squash or rebase merges.");
@@ -254,7 +299,7 @@ impl App {
             match history {
                 Err(error) => {
                     ui.colored_label(
-                        Color32::YELLOW,
+                        ui.visuals().warn_fg_color,
                         format!(
                             "History incomplete: {}",
                             mask_known_values(error, known_values)
@@ -263,17 +308,20 @@ impl App {
                 }
                 Ok(view) => {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("●").color(Color32::from_rgb(237, 180, 96)));
-                        ui.label(RichText::new("observed").small());
-                        ui.label(RichText::new("◇ merge   ○ commit").small().weak());
+                        ui.colored_label(Color32::from_rgb(237, 180, 96), "Observed finding");
+                        ui.label(
+                            RichText::new("Diamond: merge · Circle: commit")
+                                .small()
+                                .weak(),
+                        );
                     });
                     ui.label(RichText::new("Unmarked commits are not known to be clean. Moves and disappearances are not inferred.").small().weak());
                     if view.history.shallow {
-                        ui.colored_label(Color32::YELLOW, "This repository has incomplete shallow history. Obtain complete history before preparing a rewrite.");
+                        ui.colored_label(ui.visuals().warn_fg_color, "This repository has incomplete shallow history. Obtain complete history before preparing a rewrite.");
                     }
                     if view.truncated {
                         ui.colored_label(
-                            Color32::YELLOW,
+                            ui.visuals().warn_fg_color,
                             "Older ancestry is not shown until more history is loaded.",
                         );
                     }
@@ -318,28 +366,8 @@ impl App {
                         for local_index in &commit.finding_indices {
                             let index = view.finding_indices[*local_index];
                             let item = &self.findings[index];
-                            let mut values = Vec::<&str>::new();
-                            for &related_index in related {
-                                let value = self.findings[related_index].secret.as_str();
-                                if !value.is_empty() && !values.contains(&value) {
-                                    values.push(value);
-                                }
-                            }
-                            let number = values
-                                .iter()
-                                .position(|value| *value == item.secret)
-                                .map(|position| position + 1);
-                            let value = format!(
-                                "Value {}{}",
-                                number.map_or_else(|| "unavailable".to_owned(), |n| n.to_string()),
-                                if item.secret == f.secret {
-                                    " · current rewrite target"
-                                } else {
-                                    " · linked"
-                                }
-                            );
                             let label = format!(
-                                "{}:{} · {} · {value}",
+                                "{}:{} · {}",
                                 mask_known_values(&item.file, known_values),
                                 mask_known_values(&item.line, known_values),
                                 mask_known_values(&item.rule, known_values)

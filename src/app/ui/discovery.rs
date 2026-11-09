@@ -44,45 +44,32 @@ impl App {
                             });
                     });
                     if self.scanner != previous_scanner { self.request_scan(); }
-                    if ui.horizontal(|ui| {
-                        super::icons::show(ui, super::icons::Icon::Scan);
-                        ui.add_enabled(!busy && !self.repo.is_empty(), egui::Button::new(RichText::new("Scan repository").strong()).fill(Color32::from_rgb(35, 104, 101)).min_size(egui::vec2(170.0, 36.0))).clicked()
-                    }).inner
-                    {
+                    ui.add_space(6.0);
+                    let action_width = ui.available_width();
+                    if ui.add_enabled(
+                        !busy && !self.repo.is_empty(),
+                        egui::Button::new(RichText::new("Scan repository").strong())
+                            .fill(Color32::from_rgb(35, 104, 101))
+                            .min_size(egui::vec2(action_width, 36.0)),
+                    ).clicked() {
                         self.request_scan();
                     }
                     ui.label(RichText::new("Automatic scans cover committed Git history. Uncommitted files are not scanned.").small().weak());
                     ui.add_space(8.0);
-                    if ui.horizontal(|ui| {
+                    ui.horizontal(|ui| {
                         super::icons::show(ui, super::icons::Icon::Refresh);
-                        ui.add_enabled(!busy && !self.repo.is_empty(), egui::Button::new("Fetch all remotes")).clicked()
-                    }).inner
-                    {
+                        ui.label(RichText::new("REMOTES").small().strong());
+                    });
+                    if ui.add_enabled(
+                        !busy && !self.repo.is_empty(),
+                        egui::Button::new("Fetch all remotes")
+                            .min_size(egui::vec2(action_width, 30.0)),
+                    ).clicked() {
                         let p = self.repo();
                         self.branches.clear();
                         self.checked.clear();
                         self.status = "Fetching remotes…".into();
                         self.task(move || ResultMessage::Status(sherlock_git::fetch(&p)));
-                    }
-                    if !self.saved_links.is_empty() {
-                        ui.separator(); ui.label("Saved value links");
-                        ui.label(RichText::new("Opaque IDs do not reveal values. Not reported means absent from current scan results, not necessarily from history.").small().weak());
-                        egui::ScrollArea::vertical().id_salt("saved_links").max_height(150.0).show(ui, |ui| {
-                        for edge in self.saved_links.clone() {
-                            let left = format!("{} ({})", &edge.left.id[..12], if edge.left.present { "reported" } else { "not reported" });
-                            let right = format!("{} ({})", &edge.right.id[..12], if edge.right.present { "reported" } else { "not reported" });
-                            ui.label(format!("{left} ↔ {right}"));
-                            if ui.add_enabled(!busy, egui::Button::new("Remove this link")).clicked() {
-                                let repo = self.link_repo.clone().unwrap_or_else(|| self.repo());
-                                let values: Vec<String> = self.findings.iter().map(|finding| finding.secret.clone()).collect();
-                                self.status = "Removing secret link…".into();
-                                self.task(move || ResultMessage::LinkGroups(sherlock_reviews::links::LinkStore::standard().and_then(|store| {
-                                    store.unlink_ids(&repo, &edge.left.id, &edge.right.id)?;
-                                    load_link_data(&store, &repo, &values)
-                                })));
-                            }
-                        }
-                        });
                     }
                     ui.add_space(16.0);
                     ui.label(
@@ -108,18 +95,28 @@ impl App {
             ui.horizontal(|ui| {
                 super::icons::show(ui, super::icons::Icon::Finding);
                 ui.heading("Scan results");
-                ui.label(RichText::new(format!("{}", self.linked_groups.len())).weak());
+                ui.label(RichText::new(format!("{}", self.value_groups.len())).weak());
             });
             ui.label(RichText::new("Choose a finding to review its evidence, history, and redaction options.").weak());
             ui.add_space(8.0);
             if !self.findings.is_empty() {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Classification:");
-                    ui.selectable_value(&mut self.filter, ReviewFilter::All, "All");
-                    ui.selectable_value(&mut self.filter, ReviewFilter::Potential, "Not reviewed");
-                    ui.selectable_value(&mut self.filter, ReviewFilter::Redact, "Redact");
-                    ui.selectable_value(&mut self.filter, ReviewFilter::FalsePositive, "False positive");
-                    ui.selectable_value(&mut self.filter, ReviewFilter::AcceptedRisk, "Accepted risk");
+                    ui.label("Classification");
+                    egui::ComboBox::from_id_salt("discovery_filter")
+                        .selected_text(match self.filter {
+                            ReviewFilter::All => "All classifications",
+                            ReviewFilter::Potential => "Not reviewed",
+                            ReviewFilter::Redact => "Redact",
+                            ReviewFilter::FalsePositive => "False positive",
+                            ReviewFilter::AcceptedRisk => "Accepted risk",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.filter, ReviewFilter::All, "All classifications");
+                            ui.selectable_value(&mut self.filter, ReviewFilter::Potential, "Not reviewed");
+                            ui.selectable_value(&mut self.filter, ReviewFilter::Redact, "Redact");
+                            ui.selectable_value(&mut self.filter, ReviewFilter::FalsePositive, "False positive");
+                            ui.selectable_value(&mut self.filter, ReviewFilter::AcceptedRisk, "Accepted risk");
+                        });
                 });
                 ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search rule, path, commit, or scanner"));
             }
@@ -145,32 +142,31 @@ impl App {
                             ui.label("The selected scanners did not report any findings. This does not guarantee the repository is free of secrets.");
                         } else {
                             ui.heading("Start an investigation");
-                            ui.label("Select a scanner and run a scan on this repository.");
+                            if self.status.to_lowercase().contains("failed") || self.status.to_lowercase().contains("could not") {
+                                super::visual::tag(ui, "Scan failed", ui.visuals().error_fg_color);
+                                ui.label(mask_known_values(&self.status, known_values));
+                                ui.label("Check the scanner installation, then retry the scan.");
+                            } else {
+                                ui.label("Select a scanner and run a scan on this repository.");
+                            }
                         }
                     });
                 } else {
                     if visible.is_empty() {
                         ui.label("No findings match these filters.");
                     }
-                    for group in &self.linked_groups {
+                    for group in &self.value_groups {
                         let Some(&i) = group.iter().find(|index| visible.contains(index)) else { continue; };
                         let f = &self.findings[i];
-                        let potential = group.iter().filter(|&&index| self.findings[index].review == Review::Unreviewed).count();
-                        let redact = group.iter().filter(|&&index| self.findings[index].review == Review::Redact).count();
-                        let false_positives = group.iter().filter(|&&index| self.findings[index].review == Review::FalsePositive).count();
-                        let accepted = group.iter().filter(|&&index| self.findings[index].review == Review::AcceptedRisk).count();
                         let text = format!(
-                            "{}   ·   {} finding(s)\n{}:{}   ·   {}\n{} not reviewed · {} redact · {} false positive · {} accepted risk{}",
-                            mask_known_values(&f.rule, &known_values),
-                            group.len(),
-                            mask_known_values(&f.file, &known_values),
-                            mask_known_values(&f.line, &known_values),
-                            mask_known_values(&f.commit, &known_values).chars().take(10).collect::<String>(),
-                            potential, redact, false_positives, accepted,
+                            "{}   ·   {} finding(s)\n{}:{}   ·   {}{}",
+                            mask_known_values(&f.rule, known_values), group.len(),
+                            mask_known_values(&f.file, known_values), mask_known_values(&f.line, known_values),
+                            mask_known_values(&f.commit, known_values).chars().take(10).collect::<String>(),
                             if f.secret.is_empty() { " · value unavailable" } else { "" }
                         );
                         if ui
-                            .add_enabled(!busy, egui::Button::new(format!("{text}\n\nReview finding →")).min_size(egui::vec2(ui.available_width(), 0.0)).selected(self.selected.is_some_and(|selected| group.contains(&selected))))
+                            .add_enabled(!busy, super::visual::selection(egui::Button::new(text).wrap().min_size(egui::vec2(ui.available_width(), 50.0)), self.selected.is_some_and(|selected| group.contains(&selected))))
                             .clicked()
                         {
                             self.history_output = None;
@@ -183,7 +179,8 @@ impl App {
                             self.branches.clear();
                             self.checked.clear();
                         }
-                        ui.separator();
+                        super::visual::counts(ui, &self.findings, group);
+                        ui.add_space(8.0);
                     }
                 }
             });

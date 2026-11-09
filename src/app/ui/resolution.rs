@@ -19,6 +19,8 @@ impl App {
                 egui::ScrollArea::vertical()
                     .id_salt("apply_page_scroll")
                     .show(ui, |ui| {
+                        ui.set_max_width(960.0);
+                        ui.add_space(12.0);
                         self.render_rewrite_preparation(ui, busy, known_values);
                         self.render_rewrite_verification(ui, busy, known_values);
                     });
@@ -33,7 +35,7 @@ impl App {
             if let Some(index) = self.selected {
                 if let Some(finding) = self.findings.get(index) {
                     let count = self
-                        .linked_groups
+                        .value_groups
                         .iter()
                         .find(|group| group.contains(&index))
                         .map_or(1, Vec::len);
@@ -53,14 +55,10 @@ impl App {
             }
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .selectable_label(
-                        !self.inspection_open && !self.links_open && !self.branches_open,
-                        "Overview",
-                    )
+                    .selectable_label(!self.inspection_open && !self.branches_open, "Overview")
                     .clicked()
                 {
                     self.inspection_open = false;
-                    self.links_open = false;
                     self.branches_open = false;
                     self.file_reveal = false;
                 }
@@ -72,7 +70,6 @@ impl App {
                     .clicked()
                 {
                     self.inspection_open = true;
-                    self.links_open = false;
                     self.branches_open = false;
                     if let Some(index) = self.selected {
                         let finding = self.findings[index].clone();
@@ -94,18 +91,6 @@ impl App {
                 if ui
                     .add_enabled(
                         !busy && self.selected.is_some(),
-                        egui::Button::new("Linked values").selected(self.links_open),
-                    )
-                    .clicked()
-                {
-                    self.inspection_open = false;
-                    self.links_open = true;
-                    self.branches_open = false;
-                    self.file_reveal = false;
-                }
-                if ui
-                    .add_enabled(
-                        !busy && self.selected.is_some(),
                         egui::Button::new("Affected branches").selected(self.branches_open),
                     )
                     .clicked()
@@ -118,7 +103,7 @@ impl App {
             if let Some(index) = self.selected {
                 let finding = self.findings[index].clone();
                 let related = self
-                    .linked_groups
+                    .value_groups
                     .iter()
                     .find(|group| group.contains(&index))
                     .cloned()
@@ -146,20 +131,20 @@ impl App {
             self.render_review_complete(ctx, busy);
             return;
         }
-        if self.page == Page::Resolution && self.links_open {
-            self.render_links_workspace(ctx, busy, known_values);
-            return;
-        }
-
         if self.page == Page::Resolution && !self.inspection_open {
             egui::SidePanel::left("workspace_list")
                 .resizable(true)
                 .default_width(310.0)
                 .show(ctx, |ui| {
                     ui.heading("Secret workspaces");
-                    ui.label(RichText::new(format!("{} investigations", self.linked_groups.len())).weak());
+                    ui.label(
+                        RichText::new(format!("{} investigations", self.value_groups.len())).weak(),
+                    );
                     ui.add_space(8.0);
-                    ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search rule, path, commit, or scanner"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search)
+                            .hint_text("Search rule, path, commit, or scanner"),
+                    );
                     egui::ComboBox::from_id_salt("workspace_filter")
                         .selected_text(match self.filter {
                             ReviewFilter::All => "All classifications",
@@ -169,36 +154,81 @@ impl App {
                             ReviewFilter::AcceptedRisk => "Accepted risk",
                         })
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.filter, ReviewFilter::All, "All classifications");
-                            ui.selectable_value(&mut self.filter, ReviewFilter::Potential, "Not reviewed");
+                            ui.selectable_value(
+                                &mut self.filter,
+                                ReviewFilter::All,
+                                "All classifications",
+                            );
+                            ui.selectable_value(
+                                &mut self.filter,
+                                ReviewFilter::Potential,
+                                "Not reviewed",
+                            );
                             ui.selectable_value(&mut self.filter, ReviewFilter::Redact, "Redact");
-                            ui.selectable_value(&mut self.filter, ReviewFilter::FalsePositive, "False positive");
-                            ui.selectable_value(&mut self.filter, ReviewFilter::AcceptedRisk, "Accepted risk");
+                            ui.selectable_value(
+                                &mut self.filter,
+                                ReviewFilter::FalsePositive,
+                                "False positive",
+                            );
+                            ui.selectable_value(
+                                &mut self.filter,
+                                ReviewFilter::AcceptedRisk,
+                                "Accepted risk",
+                            );
                         });
                     ui.separator();
-                    egui::ScrollArea::vertical().id_salt("workspace_list_scroll").show(ui, |ui| {
-                        let mut shown = 0;
-                        for group in &self.linked_groups {
-                            let Some(&index) = group.iter().find(|&&i| workspace_finding_matches(&self.findings[i], &known_values, self.filter, &self.search)) else { continue; };
-                            shown += 1;
-                            let finding = &self.findings[index];
-                            let potential = group.iter().filter(|&&i| self.findings[i].review == Review::Unreviewed).count();
-                            let redact = group.iter().filter(|&&i| self.findings[i].review == Review::Redact).count();
-                            let false_positive = group.iter().filter(|&&i| self.findings[i].review == Review::FalsePositive).count();
-                            let accepted = group.iter().filter(|&&i| self.findings[i].review == Review::AcceptedRisk).count();
-                            let title = format!("{}  ·  {} finding(s)\n{}:{}\n{} not reviewed  ·  {} redact  ·  {} false positive  ·  {} accepted{}",
-                                mask_known_values(&finding.rule, &known_values), group.len(),
-                                mask_known_values(&finding.file, &known_values), mask_known_values(&finding.line, &known_values),
-                                potential, redact, false_positive, accepted,
-                                if finding.secret.is_empty() { "  ·  value unavailable" } else { "" });
-                            if ui.add_enabled(!busy, egui::Button::new(title).selected(self.selected.is_some_and(|selected| group.contains(&selected)))).clicked() {
-                                select_related = Some(index);
-                                self.bulk_selected.clear();
+                    egui::ScrollArea::vertical()
+                        .id_salt("workspace_list_scroll")
+                        .show(ui, |ui| {
+                            let mut shown = 0;
+                            for group in &self.value_groups {
+                                let Some(&index) = group.iter().find(|&&i| {
+                                    workspace_finding_matches(
+                                        &self.findings[i],
+                                        &known_values,
+                                        self.filter,
+                                        &self.search,
+                                    )
+                                }) else {
+                                    continue;
+                                };
+                                shown += 1;
+                                let finding = &self.findings[index];
+                                let title = format!(
+                                    "{}  ·  {} finding(s)\n{}:{}{}",
+                                    mask_known_values(&finding.rule, known_values),
+                                    group.len(),
+                                    mask_known_values(&finding.file, known_values),
+                                    mask_known_values(&finding.line, known_values),
+                                    if finding.secret.is_empty() {
+                                        "  ·  value unavailable"
+                                    } else {
+                                        ""
+                                    }
+                                );
+                                if ui
+                                    .add_enabled(
+                                        !busy,
+                                        super::visual::selection(
+                                            egui::Button::new(title)
+                                                .wrap()
+                                                .min_size(egui::vec2(ui.available_width(), 40.0)),
+                                            self.selected
+                                                .is_some_and(|selected| group.contains(&selected)),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    select_related = Some(index);
+                                    self.bulk_selected.clear();
+                                }
+                                super::visual::counts(ui, &self.findings, group);
+                                ui.add_space(8.0);
                             }
-                            ui.add_space(4.0);
-                        }
-                        if shown == 0 { ui.label("No workspaces match these filters."); }
-                    });
+                            if shown == 0 {
+                                ui.label("No workspaces match these filters.");
+                            }
+                        });
                 });
         }
         if self.page == Page::Resolution && self.inspection_open {
@@ -235,10 +265,12 @@ impl App {
                             });
                             ui.horizontal(|ui| {
                                 super::icons::show(ui, super::icons::Icon::Commit);
+                                let commit = mask_known_values(&f.commit, known_values);
                                 ui.label(format!(
                                     "Commit  {}",
-                                    mask_known_values(&f.commit, &known_values)
-                                ));
+                                    commit.chars().take(10).collect::<String>()
+                                ))
+                                .on_hover_text(commit);
                             });
                             ui.horizontal(|ui| {
                                 if f.secret.is_empty() {
@@ -276,7 +308,7 @@ impl App {
                                 ));
                             }
                             let related = self
-                                .linked_groups
+                                .value_groups
                                 .iter()
                                 .find(|group| group.contains(&index))
                                 .cloned()
@@ -295,7 +327,7 @@ impl App {
                                 .add_enabled(
                                     !busy && self.receiver.is_none(),
                                     egui::Button::new(
-                                        RichText::new("Review history and redaction preview →")
+                                        RichText::new("Review history and redaction preview")
                                             .strong(),
                                     )
                                     .fill(Color32::from_rgb(35, 104, 101)),
@@ -318,14 +350,6 @@ impl App {
                                     )
                                 });
                             }
-                            if !f.secret.is_empty()
-                                && ui
-                                    .add_enabled(!busy, egui::Button::new("Manage linked values →"))
-                                    .clicked()
-                            {
-                                self.links_open = true;
-                                self.link_candidate = None;
-                            }
                             if !f.secret.is_empty() {
                                 ui.separator();
                                 if ui
@@ -335,8 +359,7 @@ impl App {
                                     )
                                     .clicked()
                                 {
-                                    let repo =
-                                        self.link_repo.clone().unwrap_or_else(|| self.repo());
+                                    let repo = self.repo();
                                     let value = f.secret.clone();
                                     self.completion_output = None;
                                     self.task(move || {
@@ -388,7 +411,29 @@ impl App {
         known_values: &[String],
     ) {
         ui.separator();
-        ui.label(RichText::new("AFFECTED BRANCHES").small().strong());
+        let group_index = self
+            .value_groups
+            .iter()
+            .position(|group| group.contains(&index));
+        let count = self
+            .branches
+            .iter()
+            .filter(|branch| {
+                group_index.is_some_and(|group| {
+                    self.branch_workspaces
+                        .get(&branch.name)
+                        .is_some_and(|groups| groups.contains(&group))
+                })
+            })
+            .count();
+        let heading =
+            if !self.branch_load_attempted || self.receiver.is_some() || self.branch_snapshot_stale
+            {
+                "AFFECTED BRANCHES".to_owned()
+            } else {
+                format!("AFFECTED BRANCHES · {count}")
+            };
+        ui.label(RichText::new(heading).small().strong());
         let has_targets = self
             .findings
             .iter()
@@ -410,14 +455,10 @@ impl App {
         }
         if self.branch_snapshot_stale {
             ui.colored_label(
-                Color32::YELLOW,
+                ui.visuals().warn_fg_color,
                 "Branch information needs to be refreshed before applying.",
             );
         }
-        let group_index = self
-            .linked_groups
-            .iter()
-            .position(|group| group.contains(&index));
         let mut shown = 0;
         for (i, branch) in self.branches.iter().enumerate() {
             if !group_index.is_some_and(|group| {
@@ -436,11 +477,16 @@ impl App {
                         mask_known_values(&branch.name, known_values),
                     ),
                 );
-                ui.weak(if self.checked[i] {
-                    "Included"
-                } else {
-                    "Excluded"
-                });
+                let included = self.checked[i];
+                super::visual::tag(
+                    ui,
+                    if included { "Included" } else { "Excluded" },
+                    if included {
+                        Color32::from_rgb(119, 202, 173)
+                    } else {
+                        ui.visuals().warn_fg_color
+                    },
+                );
             });
         }
         if shown == 0 && self.receiver.is_none() {
@@ -450,52 +496,12 @@ impl App {
         if ui
             .add_enabled(
                 !busy && self.receiver.is_none(),
-                egui::Button::new("View affected branches and history →"),
+                egui::Button::new("View affected branches and history"),
             )
             .clicked()
         {
             self.open_affected_branches();
         }
-    }
-
-    fn render_links_workspace(&mut self, ctx: &egui::Context, busy: bool, known_values: &[String]) {
-        let Some(index) = self.selected else {
-            self.links_open = false;
-            return;
-        };
-        let f = self.findings[index].clone();
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if ui.button("← Back to finding details").clicked() { self.links_open = false; }
-            ui.add_space(12.0);
-            ui.label(format!("Current finding: {}:{} · {}", mask_known_values(&f.file, known_values), mask_known_values(&f.line, known_values), mask_known_values(&f.rule, known_values)));
-                if !f.secret.is_empty() {
-                    ui.separator();
-                    ui.heading("Link detected values");
-                    ui.label("Choose a finding to associate its value with the current value.");
-                    let candidates: Vec<usize> = self.findings.iter().enumerate().filter(|(_, candidate)| !candidate.secret.is_empty() && candidate.secret != f.secret).map(|(i, _)| i).collect();
-                    if self.link_candidate.is_some_and(|candidate| !candidates.contains(&candidate)) { self.link_candidate = None; }
-                    let candidate_label = self.link_candidate.map(|i| format!("{}:{} · {}", mask_known_values(&self.findings[i].file, &known_values), mask_known_values(&self.findings[i].line, &known_values), mask_known_values(&self.findings[i].rule, &known_values))).unwrap_or_else(|| "Select another finding".into());
-                    ui.add_enabled_ui(!busy, |ui| { egui::ComboBox::from_id_salt("link_candidate").selected_text(candidate_label).show_ui(ui, |ui| {
-                        for &i in &candidates { let item = &self.findings[i]; ui.selectable_value(&mut self.link_candidate, Some(i), format!("{}:{} · {}", mask_known_values(&item.file, &known_values), mask_known_values(&item.line, &known_values), mask_known_values(&item.rule, &known_values))); }
-                    }); });
-                    if let Some(candidate) = self.link_candidate {
-                        let connected = self.linked_groups.iter().any(|group| group.contains(&index) && group.contains(&candidate));
-                        ui.label(if connected { "Currently in the same linked group (possibly through other values)." } else { "Not currently in the same linked group." });
-                    }
-                    ui.label(RichText::new("Links persist locally using the system credential store. Unlink removes the direct link; other links may still connect the values.").small().weak());
-                    ui.horizontal(|ui| { for (label, linked) in [("Link values", true), ("Unlink values", false)] {
-                        if ui.add_enabled(!busy && self.link_candidate.is_some(), egui::Button::new(label)).clicked() {
-                            let repo = self.link_repo.clone().unwrap_or_else(|| self.repo()); let candidate = self.link_candidate.unwrap(); let a = f.secret.clone(); let b = self.findings[candidate].secret.clone();
-                            let values: Vec<String> = self.findings.iter().map(|finding| finding.secret.clone()).collect();
-                            self.status = "Saving secret links…".into();
-                            self.task(move || ResultMessage::LinkGroups(sherlock_reviews::links::LinkStore::standard().and_then(|store| {
-                                store.set_link(&repo, &a, &b, linked)?;
-                                load_link_data(&store, &repo, &values)
-                            })));
-                        }
-                    }});
-                }
-        });
     }
 
     fn render_inspection_workspace(
@@ -510,7 +516,7 @@ impl App {
         };
         let finding = self.findings[index].clone();
         let related = self
-            .linked_groups
+            .value_groups
             .iter()
             .find(|group| group.contains(&index))
             .cloned()
@@ -520,7 +526,7 @@ impl App {
             .default_width(400.0)
             .min_width(240.0)
             .show(ctx, |ui| {
-                if ui.button("← Back to finding details").clicked() {
+                if ui.button("Back to finding details").clicked() {
                     self.inspection_open = false;
                     self.file_reveal = false;
                     self.diff_cache = None;
@@ -548,7 +554,7 @@ impl App {
             && ui
                 .add_enabled(
                     !busy,
-                    egui::Button::new("Review resolutions and next steps →"),
+                    egui::Button::new("Review resolutions and next steps"),
                 )
                 .clicked()
         {
@@ -583,7 +589,7 @@ impl App {
                     ui.label("The detected values for these findings are unavailable, so redaction cannot be prepared.");
                 }
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!busy && first_redact.is_some(), egui::Button::new(RichText::new("Apply review →").strong()).fill(Color32::from_rgb(35, 104, 101))).clicked() {
+                    if ui.add_enabled(!busy && first_redact.is_some(), egui::Button::new(RichText::new("Apply review").strong()).fill(Color32::from_rgb(35, 104, 101))).clicked() {
                         self.selected = first_redact;
                         self.review_complete_confirm = false;
                         self.open_affected_branches();

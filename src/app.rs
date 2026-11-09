@@ -24,7 +24,7 @@ enum Page {
 
 use rewrite::{check_exact, scan_prepared, PreparedRewrite};
 
-use tasks::{load_link_data, ResultMessage};
+use tasks::ResultMessage;
 
 pub struct App {
     logo_light: Option<egui::TextureHandle>,
@@ -39,7 +39,6 @@ pub struct App {
     page: Page,
     inspection_open: bool,
     review_complete_confirm: bool,
-    links_open: bool,
     branches_open: bool,
     rewrite_confirm: bool,
     conflict_acknowledged: bool,
@@ -62,10 +61,7 @@ pub struct App {
     file_side_by_side: bool,
     diff_cache: Option<ui::resolution::diff::DiffCache>,
     file_search: String,
-    linked_groups: Vec<Vec<usize>>,
-    saved_links: Vec<sherlock_reviews::links::LinkEdge>,
-    link_candidate: Option<usize>,
-    link_repo: Option<PathBuf>,
+    value_groups: Vec<Vec<usize>>,
     repo: String,
     scanner: Scanner,
     findings: Vec<Finding>,
@@ -107,7 +103,6 @@ impl Default for App {
             page: Page::Discovery,
             inspection_open: false,
             review_complete_confirm: false,
-            links_open: false,
             branches_open: false,
             rewrite_confirm: false,
             conflict_acknowledged: false,
@@ -130,10 +125,7 @@ impl Default for App {
             file_side_by_side: false,
             diff_cache: None,
             file_search: String::new(),
-            linked_groups: Vec::new(),
-            saved_links: Vec::new(),
-            link_candidate: None,
-            link_repo: None,
+            value_groups: Vec::new(),
             repo: String::new(),
             scanner: Scanner::Both,
             findings: vec![],
@@ -213,7 +205,6 @@ impl eframe::App for App {
         if self.page != Page::Resolution {
             self.file_reveal = false;
             self.inspection_open = false;
-            self.links_open = false;
             self.branches_open = false;
             self.file_preview = None;
             self.file_comparison = None;

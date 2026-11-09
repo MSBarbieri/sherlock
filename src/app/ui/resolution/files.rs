@@ -105,9 +105,6 @@ impl App {
         let mut show_preview = false;
         if let Some(index) = self.file_preview.as_ref().map(|(index, _)| *index) {
             let finding = &self.findings[index];
-            if finding.secret != target.secret {
-                ui.colored_label(Color32::YELLOW, "This finding is for a linked value. The preview still targets the current workspace value; select the linked finding in details to preview its value.");
-            }
             ui.label(format!(
                 "Review finding: {}:{} · {}",
                 mask_known_values(&finding.file, known_values),

@@ -12,8 +12,13 @@ impl App {
             .clone()
             .filter(|prepared| prepared.source == self.repo())
         {
+            ui.add_space(16.0);
             ui.separator();
-            ui.heading("Apply result");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                super::super::super::icons::show(ui, super::super::super::icons::Icon::Branch);
+                ui.heading("Apply result");
+            });
             ui.label("New local branches were created. Existing branches and the working tree were not changed.");
             ui.weak("The apply result is saved under the repository Git directory in sherlock/apply-results. Check results below describe the recorded output tips.");
             ui.label(mask_known_values(
@@ -22,7 +27,7 @@ impl App {
             ));
             for (source, output) in prepared.source_refs.iter().zip(&prepared.refs) {
                 ui.label(mask_known_values(
-                    &format!("{source} → {}", output.name),
+                    &format!("{source} to {}", output.name),
                     &known_values,
                 ));
             }
@@ -46,7 +51,10 @@ impl App {
             if let Some(graph) = &self.rewritten_history {
                 match graph {
                     Err(error) => {
-                        ui.colored_label(Color32::YELLOW, mask_known_values(error, known_values));
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            mask_known_values(error, known_values),
+                        );
                     }
                     Ok(graph) => {
                         ui.label("Rewritten history · paired branch tips are listed above. This graph does not assert that unmarked commits are clean.");
@@ -66,6 +74,10 @@ impl App {
                     }
                 }
             }
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.strong("EXACT-VALUE CHECK");
             ui.label("Checks every included exact value in file blobs at the recorded output tips, including binary files. Does not scan commit messages, LFS payloads, submodules, or other refs.");
             if ui
                 .add_enabled(
@@ -147,7 +159,7 @@ impl App {
                 }
                 ui.label(RichText::new("Binary blobs are detectable but are not rewritten by Sherlock. Non-UTF-8 paths are displayed approximately.").small().weak());
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Review exact matches →"))
+                    .add_enabled(!busy, egui::Button::new("Review exact matches"))
                     .clicked()
                 {
                     let mut findings = Vec::new();
@@ -185,8 +197,7 @@ impl App {
                         .display()
                         .to_string();
                     self.findings = findings;
-                    self.linked_groups = group_by_secret(&self.findings);
-                    self.link_candidate = None;
+                    self.value_groups = group_by_secret(&self.findings);
                     self.selected = None;
                     self.branches.clear();
                     self.checked.clear();
@@ -194,21 +205,13 @@ impl App {
                     self.scan_completed = true;
                     self.page = Page::Discovery;
                     self.status = "Reviewing exact matches. Binary blobs are not rewritten and original refs remain sensitive.".into();
-                    let repo = self.link_repo.clone().unwrap_or_else(|| self.repo());
-                    let values: Vec<String> = self
-                        .findings
-                        .iter()
-                        .map(|finding| finding.secret.clone())
-                        .collect();
-                    self.task(move || {
-                        ResultMessage::LinkGroups(
-                            sherlock_reviews::links::LinkStore::standard()
-                                .and_then(|store| load_link_data(&store, &repo, &values)),
-                        )
-                    });
                 }
             }
+            ui.add_space(12.0);
             ui.separator();
+            ui.add_space(6.0);
+            ui.strong("SCANNER CHECK");
+            ui.label(RichText::new("Scanner").small().weak());
             ui.add_enabled_ui(!busy, |ui| {
                 egui::ComboBox::from_id_salt("verification_scanner")
                     .selected_text(self.scanner.label())
@@ -236,6 +239,10 @@ impl App {
                 ui.separator();
                 ui.label(mask_known_values(result, &known_values));
             }
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.strong("COMPLETION");
             let exact_ok = self.verification_output.as_ref().is_some_and(|output| {
                 output.starts_with("Exact-value check of reachable file blobs")
             });
@@ -246,7 +253,7 @@ impl App {
                 )
                 .clicked()
             {
-                let repo = self.link_repo.clone().unwrap_or_else(|| self.repo());
+                let repo = self.repo();
                 let value = prepared.value.clone();
                 let scanner = self.scanner_used.unwrap();
                 let exact_summary = self.verification_output.clone().unwrap_or_default();
@@ -273,7 +280,7 @@ impl App {
                     .source_refs
                     .iter()
                     .zip(&prepared.refs)
-                    .map(|(source, output)| format!("{} → {}", sanitize(source), output.name))
+                    .map(|(source, output)| format!("{} to {}", sanitize(source), output.name))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let excluded = prepared
@@ -285,7 +292,7 @@ impl App {
                 let record = sherlock_reviews::links::CompletionRecord {
                             output_tips: prepared.refs.iter().map(|entry| sherlock_reviews::links::CompletionTip { reference: entry.name.clone(), commit: entry.tip.clone() }).collect(),
                             scanners: vec![scanner.label().into()],
-                            checks_summary: format!("Repository: {}\nSource to output: {mapping}\nExcluded known refs: {}\nUnplaced findings: {}\n{}Scanner: {} distinct finding(s), {exact_matches} with the selected exact value. Only this value received the exact check; linked variants were not covered. Scanner coverage is limited.", sanitize(&prepared.destination.display().to_string()), if excluded.is_empty() { "none" } else { &excluded }, if prepared.has_unplaced_findings { "yes" } else { "none known" }, sanitize(&exact_summary), self.scanner_findings.len()),
+                            checks_summary: format!("Repository: {}\nSource to output: {mapping}\nExcluded known refs: {}\nUnplaced findings: {}\n{}Scanner: {} distinct finding(s), {exact_matches} with the selected exact value. Only this value received the exact check. Scanner coverage is limited.", sanitize(&prepared.destination.display().to_string()), if excluded.is_empty() { "none" } else { &excluded }, if prepared.has_unplaced_findings { "yes" } else { "none known" }, sanitize(&exact_summary), self.scanner_findings.len()),
                         };
                 self.completion_output = None;
                 self.task(move || {
@@ -304,7 +311,7 @@ impl App {
             if !self.scanner_findings.is_empty() {
                 ui.label("Continue with the scanner findings. Original refs are still sensitive; select branches carefully.");
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Review findings →"))
+                    .add_enabled(!busy, egui::Button::new("Review findings"))
                     .clicked()
                 {
                     self.repo = prepared.destination.display().to_string();
@@ -312,8 +319,7 @@ impl App {
                         .display()
                         .to_string();
                     self.findings = std::mem::take(&mut self.scanner_findings);
-                    self.linked_groups = group_by_secret(&self.findings);
-                    self.link_candidate = None;
+                    self.value_groups = group_by_secret(&self.findings);
                     self.selected = None;
                     self.branches.clear();
                     self.checked.clear();
@@ -321,18 +327,6 @@ impl App {
                     self.scan_completed = true;
                     self.page = Page::Discovery;
                     self.status = "Reviewing scanner findings from the rewritten branches. Original refs remain sensitive.".into();
-                    let repo = self.link_repo.clone().unwrap_or_else(|| self.repo());
-                    let values: Vec<String> = self
-                        .findings
-                        .iter()
-                        .map(|finding| finding.secret.clone())
-                        .collect();
-                    self.task(move || {
-                        ResultMessage::LinkGroups(
-                            sherlock_reviews::links::LinkStore::standard()
-                                .and_then(|store| load_link_data(&store, &repo, &values)),
-                        )
-                    });
                 }
             }
         }

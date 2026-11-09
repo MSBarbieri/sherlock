@@ -1,6 +1,6 @@
 # Decision: Remove links between distinct secret values
 
-Status: accepted; implementation pending.
+Status: accepted; implemented.
 
 ## Decision and rationale
 

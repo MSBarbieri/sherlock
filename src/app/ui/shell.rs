@@ -53,15 +53,32 @@ impl App {
             .resizable(true)
             .default_height(42.0)
             .show(ctx, |ui| {
-                ui.label(if busy {
-                    "●  Working…"
+                let status = self.status.to_lowercase();
+                let (label, color) = if busy {
+                    ("Working", Color32::from_rgb(132, 187, 241))
+                } else if status.contains("failed")
+                    || status.contains("could not")
+                    || status.contains("error")
+                {
+                    ("Error", ui.visuals().error_fg_color)
+                } else if status.contains("incomplete") || status.contains("out of date") {
+                    ("Attention", ui.visuals().warn_fg_color)
+                } else if status.contains("complete")
+                    || status.contains("saved")
+                    || status.contains("ready")
+                {
+                    ("Complete", Color32::from_rgb(119, 202, 173))
                 } else {
-                    "●  Activity"
+                    ("Activity", Color32::from_rgb(181, 185, 193))
+                };
+                ui.horizontal_wrapped(|ui| {
+                    super::visual::tag(ui, label, color);
+                    ui.label(mask_known_values(&self.status, known_values));
                 });
-                ui.label(mask_known_values(&self.status, &known_values));
                 if self.scan_completed && self.scan_stale {
                     ui.label(
-                        RichText::new("History results may be out of date.").color(Color32::YELLOW),
+                        RichText::new("History results may be out of date.")
+                            .color(ui.visuals().warn_fg_color),
                     );
                 }
                 if let Some(error) = &self.monitor.error {
@@ -70,14 +87,14 @@ impl App {
                             "Automatic monitoring unavailable: {}",
                             mask_known_values(error, known_values)
                         ))
-                        .color(Color32::YELLOW),
+                        .color(ui.visuals().warn_fg_color),
                     );
                 } else if self.monitor.worktree_dirty {
                     ui.label(
                         RichText::new(
                             "Uncommitted changes detected; history scans do not cover them.",
                         )
-                        .color(Color32::YELLOW),
+                        .color(ui.visuals().warn_fg_color),
                     );
                 }
                 if self.automatic_scan_pending && busy {
@@ -85,7 +102,7 @@ impl App {
                 }
             });
         egui::SidePanel::left("navigation_rail")
-            .exact_width(66.0)
+            .exact_width(84.0)
             .resizable(false)
             .show(ctx, |ui| {
                 ui.add_space(12.0);
@@ -97,7 +114,6 @@ impl App {
                         .clicked()
                     {
                         self.page = Page::Discovery;
-                        self.links_open = false;
                         self.revealed = None;
                         self.file_reveal = false;
                     }

@@ -1,14 +1,5 @@
 use super::*;
 
-pub(super) type LinkData = (Vec<Vec<usize>>, Vec<sherlock_reviews::links::LinkEdge>);
-pub(super) fn load_link_data(
-    store: &sherlock_reviews::links::LinkStore,
-    repo: &std::path::Path,
-    values: &[String],
-) -> Result<LinkData, String> {
-    let refs: Vec<&str> = values.iter().map(String::as_str).collect();
-    Ok((store.groups(repo, &refs)?, store.edges(repo, &refs)?))
-}
 pub(super) enum ResultMessage {
     Rewrite(Result<(PreparedRewrite, String), String>),
     AutoChecks(
@@ -25,7 +16,6 @@ pub(super) enum ResultMessage {
     RewrittenHistory(Result<HistoryView, String>),
     FilePreview(usize, Result<sherlock_git::FilePreview, String>),
     FileComparison(usize, Result<sherlock_git::FileComparison, String>),
-    LinkGroups(Result<LinkData, String>),
     Scan(Result<Vec<Finding>, String>),
     Branches(
         Result<
@@ -108,21 +98,7 @@ impl App {
                                 self.page = Page::Discovery;
                             }
                             self.findings = f;
-                            self.linked_groups = group_by_secret(&self.findings);
-                            self.link_candidate = None;
-                            let repo = self.link_repo.clone().unwrap_or_else(|| self.repo());
-                            self.link_repo = Some(repo.clone());
-                            let values: Vec<String> = self
-                                .findings
-                                .iter()
-                                .map(|finding| finding.secret.clone())
-                                .collect();
-                            self.task(move || {
-                                ResultMessage::LinkGroups(
-                                    sherlock_reviews::links::LinkStore::standard()
-                                        .and_then(|store| load_link_data(&store, &repo, &values)),
-                                )
-                            });
+                            self.value_groups = group_by_secret(&self.findings);
                             self.selected = next_selected;
                             // Batch selections contain indices and cannot survive a reordered scan.
                             self.bulk_selected.clear();
@@ -153,7 +129,7 @@ impl App {
                             if self.branches_open && self.history_reference.is_some() {
                                 if let Some(selected) = self.selected {
                                     let related = self
-                                        .linked_groups
+                                        .value_groups
                                         .iter()
                                         .find(|group| group.contains(&selected))
                                         .cloned()
@@ -228,7 +204,7 @@ impl App {
                             }
                             self.status = match registration {
                                 Ok(()) => "Rewrite checks finished. Review each result and its coverage.".into(),
-                                Err(error) => format!("Rewrite checks finished, but this mirror could not be linked to its original workspace: {error}. In this session links remain available; reopening the mirror may not restore them."),
+                                Err(error) => format!("Rewrite checks finished, but this mirror could not be linked to its original workspace: {error}. Completion records may not be available from the mirror."),
                             };
                         }
                         ResultMessage::Completion(result) => {
@@ -249,21 +225,6 @@ impl App {
                                 Err(e) => format!("Could not access completion record: {e}"),
                             });
                         }
-                        ResultMessage::LinkGroups(Ok((groups, edges))) => {
-                            self.branch_load_attempted = false;
-                            self.branches.clear();
-                            self.checked.clear();
-                            self.branch_workspaces.clear();
-                            self.rewrite_confirm = false;
-                            self.linked_groups = groups;
-                            self.saved_links = edges;
-                            self.history_output = None;
-                            self.completion_output = None;
-                            self.status = "Secret links loaded.".into();
-                        }
-                        ResultMessage::LinkGroups(Err(e)) => {
-                            self.status = format!("Could not load secret links: {e}");
-                        }
                         ResultMessage::History(Ok(result)) => {
                             self.history_output = Some(Ok(result));
                             self.status = "Occurrence history ready.".into();
@@ -278,7 +239,7 @@ impl App {
                             if self.inspection_open && self.history_output.is_none() {
                                 if let Some(selected) = self.selected {
                                     let related = self
-                                        .linked_groups
+                                        .value_groups
                                         .iter()
                                         .find(|group| group.contains(&selected))
                                         .cloned()

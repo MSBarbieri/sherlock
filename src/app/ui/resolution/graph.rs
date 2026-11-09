@@ -111,7 +111,7 @@ pub(super) fn show(
             },
             Scope::default(),
         ] {
-            ui.colored_label(scope.color(), format!("● {}", scope.label()));
+            ui.colored_label(scope.color(), scope.label());
         }
     });
     ui.weak("Commit colors show known ancestry, not findings or rewrite success. Gray connections show graph structure; missing or changed tips have unknown scope.");
@@ -199,7 +199,7 @@ pub(super) fn show(
                             .circle_filled(egui::pos2(x, rect.center().y), 3.0, color);
                         let label = format!(
                             "{} {} commits without known findings",
-                            if expanded { "▾" } else { "▸" },
+                            if expanded { "-" } else { "+" },
                             stretch.len()
                         );
                         response.widget_info(|| {
