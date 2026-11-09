@@ -55,7 +55,10 @@ impl App {
             }
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .selectable_label(!self.inspection_open && !self.branches_open, "Overview")
+                    .add(super::visual::navigation(
+                        "Overview",
+                        !self.inspection_open && !self.branches_open,
+                    ))
                     .clicked()
                 {
                     self.inspection_open = false;
@@ -65,7 +68,7 @@ impl App {
                 if ui
                     .add_enabled(
                         !busy && self.selected.is_some(),
-                        egui::Button::new("History & preview").selected(self.inspection_open),
+                        super::visual::navigation("History & preview", self.inspection_open),
                     )
                     .clicked()
                 {
@@ -91,7 +94,7 @@ impl App {
                 if ui
                     .add_enabled(
                         !busy && self.selected.is_some(),
-                        egui::Button::new("Affected branches").selected(self.branches_open),
+                        super::visual::navigation("Affected branches", self.branches_open),
                     )
                     .clicked()
                 {

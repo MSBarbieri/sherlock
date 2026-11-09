@@ -109,7 +109,10 @@ impl App {
                 ui.vertical_centered(|ui| {
                     super::icons::show(ui, super::icons::Icon::Scan);
                     if ui
-                        .selectable_label(self.page == Page::Discovery, "Scan")
+                        .add(super::visual::navigation(
+                            "Scan",
+                            self.page == Page::Discovery,
+                        ))
                         .on_hover_text("Repository and scan")
                         .clicked()
                     {
@@ -122,7 +125,7 @@ impl App {
                     if ui
                         .add_enabled(
                             self.selected.is_some(),
-                            egui::Button::new("Review").selected(self.page == Page::Resolution),
+                            super::visual::navigation("Review", self.page == Page::Resolution),
                         )
                         .on_hover_text("Secret workspace")
                         .clicked()
@@ -134,7 +137,7 @@ impl App {
                     if ui
                         .add_enabled(
                             self.scan_completed,
-                            egui::Button::new("Apply").selected(self.page == Page::Apply),
+                            super::visual::navigation("Apply", self.page == Page::Apply),
                         )
                         .on_hover_text("Repository-wide apply review")
                         .clicked()

@@ -10,7 +10,6 @@ pub fn install(ctx: &egui::Context) {
     let raised = Color32::from_rgb(38, 36, 36);
     let border = Color32::from_rgb(76, 72, 72);
     let text = Color32::from_rgb(232, 230, 229);
-    let accent = Color32::from_rgb(43, 158, 151);
     visuals.panel_fill = surface;
     visuals.window_fill = raised;
     visuals.extreme_bg_color = Color32::from_rgb(22, 20, 20);
@@ -19,8 +18,8 @@ pub fn install(ctx: &egui::Context) {
     visuals.window_stroke = Stroke::new(1.0_f32, border);
     visuals.window_corner_radius = CornerRadius::same(8);
     visuals.menu_corner_radius = CornerRadius::same(7);
-    visuals.selection.bg_fill = Color32::from_rgb(35, 104, 101);
-    visuals.selection.stroke = Stroke::new(1.0_f32, accent);
+    visuals.selection.bg_fill = Color32::from_rgb(31, 64, 63);
+    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(75, 166, 157));
     visuals.hyperlink_color = Color32::from_rgb(103, 205, 197);
     visuals.warn_fg_color = Color32::from_rgb(234, 183, 92);
     visuals.error_fg_color = Color32::from_rgb(235, 105, 110);

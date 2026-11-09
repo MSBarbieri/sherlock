@@ -57,6 +57,14 @@ pub(super) fn counts(ui: &mut egui::Ui, findings: &[Finding], indices: &[usize])
     });
 }
 
+/// Consistent navigation control for both the rail and workspace tabs.
+pub(super) fn navigation(label: &str, selected: bool) -> egui::Button<'_> {
+    selection(
+        egui::Button::new(label).min_size(egui::vec2(0.0, 30.0)),
+        selected,
+    )
+}
+
 pub(super) fn selection(button: egui::Button<'_>, selected: bool) -> egui::Button<'_> {
     if selected {
         button

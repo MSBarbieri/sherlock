@@ -60,7 +60,8 @@ impl App {
                                     if ui
                                         .add_enabled(
                                             !busy,
-                                            egui::Button::new(label).selected(
+                                            crate::app::ui::visual::selection(
+                                                egui::Button::new(label),
                                                 self.file_preview
                                                     .as_ref()
                                                     .is_some_and(|(i, _)| *i == index),
