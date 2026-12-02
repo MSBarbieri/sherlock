@@ -39,6 +39,33 @@ fn run(program: &str, args: &[&str], dir: Option<&Path>) -> Result<String, Strin
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+// Isolate history operations from concurrently modified replace refs and grafts.
+// This is set on each child, never on the process-wide environment.
+fn isolate_history(command: &mut Command) {
+    command.args(["-c", "advice.graftFileDeprecated=false"]);
+    command.env("GIT_NO_REPLACE_OBJECTS", "1");
+    #[cfg(windows)]
+    command.env("GIT_GRAFT_FILE", "NUL");
+    #[cfg(not(windows))]
+    command.env("GIT_GRAFT_FILE", "/dev/null");
+}
+
+fn run_history(args: &[&str], dir: &Path) -> Result<String, String> {
+    let mut command = Command::new("git");
+    isolate_history(&mut command);
+    command.args(args).current_dir(dir);
+    let output = command
+        .output()
+        .map_err(|e| format!("Could not start git: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 /// Validate and canonicalize the root of a working tree or bare repository.
 /// Subdirectories are rejected because scanners and mirror creation clone the
 /// selected directory, and because review identities use the selected path.
@@ -75,8 +102,7 @@ pub fn branches(repo: &Path, commit: &str) -> Result<Vec<String>, String> {
     if commit.is_empty() || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("The finding has no valid commit ID.".into());
     }
-    let out = run(
-        "git",
+    let out = run_history(
         &[
             "for-each-ref",
             "--format=%(refname)",
@@ -85,7 +111,7 @@ pub fn branches(repo: &Path, commit: &str) -> Result<Vec<String>, String> {
             "refs/heads",
             "refs/remotes",
         ],
-        Some(repo),
+        repo,
     )?;
     Ok(out
         .lines()
@@ -111,7 +137,7 @@ pub fn branches_for_findings(repo: &Path, findings: &[Finding]) -> Result<Vec<St
     Ok(refs.into_iter().collect())
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefSnapshot {
     pub name: String,
     pub tip: String,
@@ -120,10 +146,9 @@ pub struct RefSnapshot {
 pub fn snapshot_refs(repo: &Path, refs: &[String]) -> Result<Vec<RefSnapshot>, String> {
     refs.iter()
         .map(|name| {
-            let tip = run(
-                "git",
+            let tip = run_history(
                 &["rev-parse", "--verify", &format!("{name}^{{commit}}")],
-                Some(repo),
+                repo,
             )?;
             Ok(RefSnapshot {
                 name: name.clone(),
@@ -166,6 +191,15 @@ pub struct PreparedHistory {
     pub status: String,
     pub commits: std::collections::HashMap<String, String>,
     pub refs: Vec<RefSnapshot>,
+    /// Whether the local operation record was saved after creating refs.
+    pub operation_record: OperationRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OperationRecord {
+    NotApplicable,
+    Saved(PathBuf),
+    Failed,
 }
 
 pub fn rewrite_related_with_mapping(
@@ -175,6 +209,7 @@ pub fn rewrite_related_with_mapping(
     snapshot: &[RefSnapshot],
 ) -> Result<PreparedHistory, String> {
     rewrite_related_impl(repo, destination, findings, snapshot, false)
+        .map_err(|error| error.to_string())
 }
 
 /// Create redacted branches in the source repository without moving existing refs.
@@ -183,6 +218,44 @@ pub fn apply_review_locally(
     findings: &[Finding],
     snapshot: &[RefSnapshot],
 ) -> Result<PreparedHistory, String> {
+    apply_review_locally_reported(repo, findings, snapshot).map_err(|error| error.to_string())
+}
+
+/// A failure before publication, or an uncertain outcome after attempting the
+/// Git ref transaction. In the latter case, inspect each intended ref before
+/// retrying; an error must not be interpreted as proof that no refs exist.
+#[derive(Debug)]
+pub enum ApplyError {
+    BeforePublication(String),
+    PublicationUnknown { intended_refs: Vec<RefSnapshot> },
+}
+
+impl std::fmt::Display for ApplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforePublication(message) => f.write_str(message),
+            Self::PublicationUnknown { .. } => f.write_str("Could not confirm whether output refs were created; inspect the repository before retrying."),
+        }
+    }
+}
+
+impl From<String> for ApplyError {
+    fn from(message: String) -> Self {
+        Self::BeforePublication(message)
+    }
+}
+impl From<&str> for ApplyError {
+    fn from(message: &str) -> Self {
+        Self::BeforePublication(message.to_owned())
+    }
+}
+
+/// Create local redacted branches and preserve structured publication status.
+pub fn apply_review_locally_reported(
+    repo: &Path,
+    findings: &[Finding],
+    snapshot: &[RefSnapshot],
+) -> Result<PreparedHistory, ApplyError> {
     rewrite_related_impl(repo, repo, findings, snapshot, true)
 }
 
@@ -192,8 +265,8 @@ fn rewrite_related_impl(
     findings: &[Finding],
     snapshot: &[RefSnapshot],
     local: bool,
-) -> Result<PreparedHistory, String> {
-    if run("git", &["rev-parse", "--is-shallow-repository"], Some(repo))?.trim() == "true" {
+) -> Result<PreparedHistory, ApplyError> {
+    if run_history(&["rev-parse", "--is-shallow-repository"], repo)?.trim() == "true" {
         return Err("This repository has incomplete shallow history; obtain complete history before preparing a rewrite.".into());
     }
     let refs: Vec<String> = snapshot.iter().map(|entry| entry.name.clone()).collect();
@@ -235,27 +308,27 @@ fn rewrite_related_impl(
     }
     let mut tips = Vec::new();
     let mut new_refs = Vec::new();
-    let existing_refs = run(
-        "git",
+    let existing_refs = run_history(
         &["for-each-ref", "--format=%(refname)", "refs/heads"],
-        Some(destination),
+        destination,
     )?;
     let existing_refs: Vec<&str> = existing_refs.lines().collect();
     if local && existing_refs.contains(&"refs/heads/sherlock-redacted") {
         return Err("The branch sherlock-redacted prevents creating branches under sherlock-redacted/. Rename it and try again.".into());
     }
     for (i, source_ref) in refs.iter().enumerate() {
-        let oid = run(
-            "git",
+        let oid = run_history(
             &["rev-parse", "--verify", &format!("{source_ref}^{{commit}}")],
-            Some(destination),
+            destination,
         )?;
         if oid.trim() != snapshot[i].tip {
             return Err("A selected branch changed while creating the mirror; inspect the destination and retry.".into());
         }
         let mut contained = false;
         for occurrence in findings.iter().filter(|f| !f.commit.is_empty()) {
-            let present = Command::new("git")
+            let mut present_command = Command::new("git");
+            isolate_history(&mut present_command);
+            let present = present_command
                 .current_dir(destination)
                 .args([
                     "cat-file",
@@ -269,7 +342,9 @@ fn rewrite_related_impl(
             if !present.success() {
                 continue;
             }
-            let status = Command::new("git")
+            let mut ancestry_command = Command::new("git");
+            isolate_history(&mut ancestry_command);
+            let status = ancestry_command
                 .current_dir(destination)
                 .args([
                     "merge-base",
@@ -333,10 +408,18 @@ fn rewrite_related_impl(
     let result =
         sherlock_rewrite::redact_many_with_mapping(destination, &tips, &values, b"[REDACTED]")?;
     let rewritten = result.tips;
+    let intended_refs: Vec<RefSnapshot> = new_refs
+        .iter()
+        .cloned()
+        .zip(rewritten.iter().cloned())
+        .map(|(name, tip)| RefSnapshot { name, tip })
+        .collect();
     // Publish all new refs in one transaction, only after every object was written.
     use std::io::Write;
     use std::process::Stdio;
-    let mut command = Command::new("git")
+    let mut git_command = Command::new("git");
+    isolate_history(&mut git_command);
+    let mut command = git_command
         .args(["update-ref", "--stdin"])
         .current_dir(destination)
         .stdin(Stdio::piped())
@@ -344,26 +427,36 @@ fn rewrite_related_impl(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Could not start git: {e}"))?;
-    {
-        let mut input = command.stdin.take().ok_or("Could not open git stdin")?;
-        writeln!(input, "start").map_err(|e| e.to_string())?;
+    // Once transaction commands are sent, a pipe or wait failure cannot prove
+    // whether Git committed. Preserve intended names and tips for recovery.
+    let write_transaction = (|| -> Result<(), std::io::Error> {
+        let mut input = command
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("Could not open git stdin"))?;
+        writeln!(input, "start")?;
         if local {
             for entry in snapshot {
-                writeln!(input, "verify {} {}", entry.name, entry.tip)
-                    .map_err(|e| e.to_string())?;
+                writeln!(input, "verify {} {}", entry.name, entry.tip)?;
             }
         }
         for (name, id) in new_refs.iter().zip(&rewritten) {
-            writeln!(input, "create {name} {id}").map_err(|e| e.to_string())?;
+            writeln!(input, "create {name} {id}")?;
         }
-        writeln!(input, "prepare\ncommit").map_err(|e| e.to_string())?;
+        writeln!(input, "prepare\ncommit")?;
+        Ok(())
+    })();
+    if write_transaction.is_err() {
+        let _ = command.wait_with_output();
+        return Err(ApplyError::PublicationUnknown { intended_refs });
     }
-    let output = command.wait_with_output().map_err(|e| e.to_string())?;
+    let output = command
+        .wait_with_output()
+        .map_err(|_| ApplyError::PublicationUnknown {
+            intended_refs: intended_refs.clone(),
+        })?;
     if !output.status.success() {
-        return Err(format!(
-            "Could not create rewritten refs: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        return Err(ApplyError::PublicationUnknown { intended_refs });
     }
     let mapping = refs
         .iter()
@@ -386,12 +479,7 @@ fn rewrite_related_impl(
         .zip(rewritten)
         .map(|(name, tip)| RefSnapshot { name, tip })
         .collect();
-    let mut state_note = String::new();
-    if local {
-        let git_dir = run("git", &["rev-parse", "--absolute-git-dir"], Some(repo))?;
-        let state_dir = PathBuf::from(git_dir.trim())
-            .join("sherlock")
-            .join("apply-results");
+    let (state_note, operation_record) = if local {
         let state = snapshot
             .iter()
             .zip(&output_refs)
@@ -404,6 +492,10 @@ fn rewrite_related_impl(
             .collect::<Vec<_>>()
             .join("\n");
         let recorded = (|| -> Result<PathBuf, String> {
+            let git_dir = run("git", &["rev-parse", "--absolute-git-dir"], Some(repo))?;
+            let state_dir = PathBuf::from(git_dir.trim())
+                .join("sherlock")
+                .join("apply-results");
             std::fs::create_dir_all(&state_dir).map_err(|e| e.to_string())?;
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -414,14 +506,19 @@ fn rewrite_related_impl(
                 .map_err(|e| e.to_string())?;
             Ok(path)
         })();
-        state_note = match recorded { Ok(path) => format!("\nApply result: {}", path.display()), Err(error) => format!("\nWarning: branches were created, but the apply result could not be saved: {error}") };
-    }
+        match recorded {
+            Ok(path) => (format!("\nApply result: {}", path.display()), OperationRecord::Saved(path)),
+            Err(error) => (format!("\nWarning: branches were created, but the apply result could not be saved: {error}"), OperationRecord::Failed),
+        }
+    } else {
+        (String::new(), OperationRecord::NotApplicable)
+    };
     let location = if local {
         "Created local redacted branches"
     } else {
         "Prepared mirror"
     };
-    Ok(PreparedHistory { status: format!("{location} in {}:\n{mapping}\n{note}{state_note}\nOriginal refs still contain the secret. Verify the new branches before sharing or pushing.", destination.display()), commits: result.commits, refs: output_refs })
+    Ok(PreparedHistory { status: format!("{location} in {}:\n{mapping}\n{note}{state_note}\nOriginal refs still contain the secret. Verify the new branches before sharing or pushing.", destination.display()), commits: result.commits, refs: output_refs, operation_record })
 }
 
 pub fn suggested_destination(repo: &Path) -> PathBuf {
@@ -519,6 +616,131 @@ mod tests {
             .unwrap(),
             "first=[REDACTED]\nsecond=[REDACTED]\n"
         );
+    }
+    #[test]
+    fn local_apply_reports_created_refs_when_operation_record_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        run("git", &["init", "-q"], Some(repo)).unwrap();
+        run(
+            "git",
+            &["config", "user.email", "test@example.com"],
+            Some(repo),
+        )
+        .unwrap();
+        run("git", &["config", "user.name", "Test"], Some(repo)).unwrap();
+        std::fs::write(repo.join("config"), "token=synthetic-secret").unwrap();
+        run("git", &["add", "config"], Some(repo)).unwrap();
+        run("git", &["commit", "-qm", "fixture"], Some(repo)).unwrap();
+        let commit = run("git", &["rev-parse", "HEAD"], Some(repo))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let refs = snapshot_refs(repo, &branches(repo, &commit).unwrap()).unwrap();
+        let finding = Finding {
+            scanner: "test",
+            rule: String::new(),
+            file: "config".into(),
+            commit,
+            line: "1".into(),
+            secret: "synthetic-secret".into(),
+            evidence: vec![],
+            review: Review::Redact,
+        };
+        // A non-directory prevents operation-record creation even as a privileged user.
+        std::fs::write(repo.join(".git/sherlock"), "block records").unwrap();
+        let result = apply_review_locally_reported(repo, &[finding], &refs).unwrap();
+        assert_eq!(result.operation_record, OperationRecord::Failed);
+        assert_eq!(result.refs.len(), 1);
+        assert_eq!(
+            run("git", &["rev-parse", &result.refs[0].name], Some(repo))
+                .unwrap()
+                .trim(),
+            result.refs[0].tip
+        );
+        assert!(result.status.contains("branches were created"));
+    }
+    #[test]
+    fn finding_branch_reachability_ignores_local_grafts() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        run("git", &["init", "-q"], Some(repo)).unwrap();
+        run(
+            "git",
+            &["config", "user.email", "test@example.com"],
+            Some(repo),
+        )
+        .unwrap();
+        run("git", &["config", "user.name", "Test"], Some(repo)).unwrap();
+        run(
+            "git",
+            &["commit", "--allow-empty", "-qm", "first"],
+            Some(repo),
+        )
+        .unwrap();
+        let first = run("git", &["rev-parse", "HEAD"], Some(repo))
+            .unwrap()
+            .trim()
+            .to_owned();
+        run(
+            "git",
+            &["commit", "--allow-empty", "-qm", "second"],
+            Some(repo),
+        )
+        .unwrap();
+        let second = run("git", &["rev-parse", "HEAD"], Some(repo))
+            .unwrap()
+            .trim()
+            .to_owned();
+        std::fs::write(repo.join(".git/info/grafts"), format!("{second}\n")).unwrap();
+        assert_eq!(
+            run("git", &["rev-list", "--count", "HEAD"], Some(repo))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+        assert!(!branches(repo, &first).unwrap().is_empty());
+    }
+    #[test]
+    fn finding_branch_reachability_ignores_replace_refs() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        run("git", &["init", "-q"], Some(repo)).unwrap();
+        run(
+            "git",
+            &["config", "user.email", "test@example.com"],
+            Some(repo),
+        )
+        .unwrap();
+        run("git", &["config", "user.name", "Test"], Some(repo)).unwrap();
+        run(
+            "git",
+            &["commit", "--allow-empty", "-qm", "first"],
+            Some(repo),
+        )
+        .unwrap();
+        let first = run("git", &["rev-parse", "HEAD"], Some(repo))
+            .unwrap()
+            .trim()
+            .to_owned();
+        run(
+            "git",
+            &["commit", "--allow-empty", "-qm", "second"],
+            Some(repo),
+        )
+        .unwrap();
+        let second = run("git", &["rev-parse", "HEAD"], Some(repo))
+            .unwrap()
+            .trim()
+            .to_owned();
+        run("git", &["replace", &second, &first], Some(repo)).unwrap();
+        assert_eq!(
+            run("git", &["rev-list", "--count", "HEAD"], Some(repo))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+        assert!(!branches(repo, &first).unwrap().is_empty());
     }
     #[test]
     fn local_apply_creates_new_refs_and_records_state_without_moving_original() {

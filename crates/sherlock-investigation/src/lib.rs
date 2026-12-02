@@ -189,6 +189,22 @@ impl InvestigationStore {
         self.read_state()
     }
 
+    /// Hold the investigation lock while validating and performing an operation.
+    /// Use the supplied identity function instead of calling store methods from
+    /// inside the callback, which would attempt to acquire the same lock again.
+    pub fn with_locked_snapshot<T>(
+        &self,
+        operation: impl FnOnce(
+            &Investigation,
+            &dyn Fn(&Finding) -> Result<String, String>,
+        ) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _lock = self.lock()?;
+        let key = self.key()?;
+        let state = self.read_state()?;
+        operation(&state, &|finding| self.identity(&key, finding))
+    }
+
     fn update(
         &self,
         change: impl FnOnce(&mut Investigation, &[u8; 32]) -> Result<(), String>,

@@ -8,6 +8,9 @@ use std::{
     process::{Command, ExitCode},
 };
 
+#[path = "sherlock_cli/apply.rs"]
+#[allow(dead_code)] // Disabled until plans bind scanner configuration.
+mod apply_cli;
 #[path = "sherlock_cli/planning.rs"]
 mod planning;
 #[path = "sherlock_cli/skill.rs"]
@@ -26,6 +29,7 @@ Usage: sherlock-cli scan [--repo PATH] [--scanner gitleaks|trufflehog|both] [--j
 Scan committed repository history with installed scanners. Detected values are masked
 by default. --explicit reveals values in this command's output, including JSON.
 Paths and other metadata can also be sensitive. Findings are not persisted by scan.
+CLI apply is not yet available; scanner configuration validation remains incomplete.
 ";
 
 #[derive(Default)]
@@ -193,6 +197,18 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let json = args.iter().any(|a| a == "--json");
+    if args[0] == "apply" {
+        let message = "Apply is not yet available: scanner configuration cannot yet be validated against the plan.";
+        if json {
+            eprintln!(
+                "{}",
+                serde_json::json!({"schema_version":1,"type":"error","error":{"message":message}})
+            );
+        } else {
+            eprintln!("Error: {message}");
+        }
+        return ExitCode::FAILURE;
+    }
     let result = (|| -> Result<String, String> {
         if args[0] == "plan" {
             return planning::run(&args[1..]);

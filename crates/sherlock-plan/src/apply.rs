@@ -1,8 +1,7 @@
 //! Experimental apply orchestration; it is not exposed by the CLI.
 //!
-//! The existing Git layer can fail after creating refs without returning their
-//! names, and repository safety preflight is not atomic with the rewrite. Do
-//! not expose this as a production apply workflow until those gaps are resolved.
+//! Plans do not yet pin the effective scanner executable and configuration.
+//! Do not expose this as a production apply workflow until that gap is resolved.
 //! Callers must obtain explicit approval before invoking it.
 use crate::Plan;
 use serde::Serialize;
@@ -67,7 +66,7 @@ pub struct ApplyInput<'a> {
     pub investigation_revision: u64,
     pub decisions: &'a BTreeMap<String, Review>,
     pub current_findings: &'a BTreeMap<String, Finding>,
-    pub reviews: &'a sherlock_reviews::ReviewStore,
+    pub reviews: &'a sherlock_reviews::ReviewTransaction<'a>,
     pub conflicts_acknowledged: bool,
 }
 
@@ -194,11 +193,20 @@ pub fn apply(
     let selected: Vec<Finding> = findings.into_iter().cloned().collect();
     progress(Progress::Rewriting);
     // Git errors may include repository-controlled or scanner output; do not emit them.
-    let prepared = sherlock_git::apply_review_locally(input.repo, &selected, &refs)
-        .map_err(|_| "Rewrite failed; output branches may have been created, so inspect the repository before retrying".to_owned())?;
-    let operation_record_saved = !prepared
-        .status
-        .contains("Warning: branches were created, but the apply result could not be saved:");
+    let prepared = sherlock_git::apply_review_locally_reported(input.repo, &selected, &refs)
+        .map_err(|error| match error {
+            sherlock_git::ApplyError::BeforePublication(_) => {
+                "Rewrite failed before publishing output branches".to_owned()
+            }
+            sherlock_git::ApplyError::PublicationUnknown { .. } => {
+                "Rewrite publication outcome is unknown; inspect the repository before retrying"
+                    .to_owned()
+            }
+        })?;
+    let operation_record_saved = matches!(
+        prepared.operation_record,
+        sherlock_git::OperationRecord::Saved(_)
+    );
     progress(Progress::BranchesCreated {
         count: prepared.refs.len(),
     });
@@ -289,13 +297,7 @@ pub fn apply(
     }
     // Scanner discoveries can themselves appear in Git ref names or object IDs.
     // Mask all result metadata after every scan, including discoveries from later refs.
-    known_values.sort_by_key(|value| std::cmp::Reverse(value.len()));
-    known_values.dedup();
-    let mask = |value: &str| {
-        known_values.iter().fold(value.to_owned(), |text, secret| {
-            text.replace(secret, "[MASKED]")
-        })
-    };
+    let mask = |value: &str| mask_values(value, &known_values);
     for branch in &mut branches {
         branch.name = mask(&branch.name);
         branch.tip = mask(&branch.tip);
@@ -317,9 +319,40 @@ pub fn apply(
     })
 }
 
+fn mask_values(text: &str, secrets: &[String]) -> String {
+    let mut ranges = Vec::new();
+    for secret in secrets.iter().filter(|s| !s.is_empty()) {
+        for (start, _) in text.char_indices() {
+            if text[start..].starts_with(secret) {
+                ranges.push((start, start + secret.len()));
+            }
+        }
+    }
+    ranges.sort_unstable();
+    let mut result = String::new();
+    let mut end = 0;
+    for (start, stop) in ranges {
+        if start < end {
+            end = end.max(stop);
+            continue;
+        }
+        result.push_str(&text[end..start]);
+        result.push_str("[MASKED]");
+        end = stop;
+    }
+    result.push_str(&text[end..]);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn result_masking_covers_overlapping_values() {
+        let masked = mask_values("ababa", &["aba".into(), "bab".into()]);
+        assert!(!masked.contains("aba"));
+        assert!(!masked.contains("bab"));
+    }
     fn git(repo: &Path, args: &[&str]) {
         assert!(Command::new("git")
             .current_dir(repo)
@@ -398,7 +431,7 @@ mod tests {
         let id = "b".repeat(64);
         let decisions = BTreeMap::from([(id.clone(), Review::Redact)]);
         let findings = BTreeMap::from([(id, finding)]);
-        let plan = Plan::create(
+        let mut plan = Plan::create(
             repo,
             "gitleaks".into(),
             1,
@@ -407,8 +440,10 @@ mod tests {
             &[secret],
         )
         .unwrap();
+        plan.bind_findings(&findings).unwrap();
         let plan_id = plan.identifier().unwrap();
         let reviews = sherlock_reviews::ReviewStore::at(repo.join("reviews.json"));
+        let tx = reviews.transaction().unwrap();
         let mut events = Vec::new();
         let result = apply(
             ApplyInput {
@@ -419,7 +454,7 @@ mod tests {
                 investigation_revision: 1,
                 decisions: &decisions,
                 current_findings: &findings,
-                reviews: &reviews,
+                reviews: &tx,
                 conflicts_acknowledged: false,
             },
             |event| events.push(event),

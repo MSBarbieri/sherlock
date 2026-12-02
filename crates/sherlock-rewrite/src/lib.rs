@@ -10,6 +10,14 @@ fn git(repo: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, Stri
     let mut command = Command::new("git");
     command
         .current_dir(repo)
+        // Keep history traversal stable even if replacement refs or grafts
+        // appear after a caller's preflight check.
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env(
+            "GIT_GRAFT_FILE",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .args(["-c", "advice.graftFileDeprecated=false"])
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

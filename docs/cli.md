@@ -10,4 +10,6 @@ A complete finding has an opaque, repository-local ID. `propose --id ID --decisi
 
 After proposing decisions, `plan create --ref refs/heads/main` creates a local plan preview for the selected full branch ref; repeat `--ref` for additional branches. Use `plan show PLAN_ID` to inspect it later. Plans include source tips and summaries, omit raw detected values, and cannot yet be applied through the CLI. Their paths, branch names, and other metadata can still be sensitive. The current preview requires complete finding identities and explicit proposals for accepted desktop reviews.
 
+Plans now bind the complete set of identified findings and accepted reviews; previews created by the earlier plan format must be regenerated. CLI apply remains disabled while scanner executable and effective configuration pinning is implemented. A fresh scan and matching findings alone cannot establish that scanner coverage stayed the same.
+
 Use `skill` to print the bundled agent guidance and `skill install --project` or `skill install --global` to install it. Installation refuses to overwrite an existing skill. Refer to `--help` for the currently available interface; planned functionality is described in [the design](cli-and-agent-design.md).

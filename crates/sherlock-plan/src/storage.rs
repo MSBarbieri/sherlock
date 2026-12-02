@@ -98,12 +98,13 @@ mod tests {
 
     fn plan() -> Plan {
         Plan {
-            version: 1,
+            version: 2,
             repository: "/test/repository".into(),
             scanner: "gitleaks".into(),
             investigation_revision: 3,
             decisions: BTreeMap::from([("a".repeat(64), Review::Redact)]),
             summary: crate::PlanSummary::default(),
+            finding_reviews: BTreeMap::from([("a".repeat(64), Review::Unreviewed)]),
             refs: vec![PlannedRef {
                 name: "refs/heads/main".into(),
                 tip: "abcdef".into(),

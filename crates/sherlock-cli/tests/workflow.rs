@@ -18,6 +18,16 @@ fn git(repo: &Path, args: &[&str]) -> String {
 
 #[test]
 fn masked_scan_proposal_and_plan_survive_separate_invocations() {
+    workflow(false);
+}
+
+#[test]
+#[ignore = "apply is disabled until scanner configuration validation is implemented"]
+fn apply_revalidates_requires_approval_and_reports_progress() {
+    workflow(true);
+}
+
+fn workflow(exercise_apply: bool) {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     let bin = temp.path().join("bin");
@@ -26,6 +36,9 @@ fn masked_scan_proposal_and_plan_survive_separate_invocations() {
     fs::create_dir_all(&bin).unwrap();
     fs::create_dir_all(&home).unwrap();
     git(&repo, &["init", "-q"]);
+    let secret = "synthetic-secret-for-cli-test";
+    fs::write(repo.join("config.env"), secret).unwrap();
+    git(&repo, &["add", "config.env"]);
     git(
         &repo,
         &[
@@ -34,18 +47,16 @@ fn masked_scan_proposal_and_plan_survive_separate_invocations() {
             "-c",
             "user.email=test@example.com",
             "commit",
-            "--allow-empty",
             "-qm",
             "initial",
         ],
     );
     let commit = git(&repo, &["rev-parse", "HEAD"]);
     let branch = git(&repo, &["symbolic-ref", "HEAD"]);
-    let secret = "synthetic-secret-for-cli-test";
     let report = temp.path().join("report.json");
     fs::write(&report, serde_json::json!([{"RuleID":"test", "File":"config.env", "Commit":commit, "StartLine":1, "Secret":secret}]).to_string()).unwrap();
     let scanner = bin.join("gitleaks");
-    fs::write(&scanner, "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = --report-path ]; then shift; cp \"$SHERLOCK_TEST_REPORT\" \"$1\"; exit $?; fi\n  shift\ndone\nexit 1\n").unwrap();
+    fs::write(&scanner, "#!/bin/sh\nscoped=0\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = --report-path ]; then shift; output=\"$1\"; fi\n  if [ \"$1\" = --log-opts ]; then scoped=1; fi\n  shift\ndone\nif [ \"$scoped\" = 1 ]; then printf '[]' > \"$output\"; else cp \"$SHERLOCK_TEST_REPORT\" \"$output\"; fi\n").unwrap();
     fs::set_permissions(&scanner, fs::Permissions::from_mode(0o700)).unwrap();
     let path = format!(
         "{}:{}",
@@ -79,4 +90,103 @@ fn masked_scan_proposal_and_plan_survive_separate_invocations() {
     let shown = run(&["plan", "show", plan_id, "--json"]);
     assert_eq!(shown["plan_id"], plan_id);
     assert_eq!(shown["plan"]["refs"][0]["name"], branch);
+
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sherlock-cli"))
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("PATH", &path)
+            .env("SHERLOCK_TEST_REPORT", &report)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    if !exercise_apply {
+        let disabled = invoke(&["apply", plan_id, "--yes", "--json"]);
+        assert!(!disabled.status.success());
+        assert!(String::from_utf8_lossy(&disabled.stderr).contains("scanner configuration"));
+        assert!(git(
+            &repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/heads/sherlock-redacted/"
+            ]
+        )
+        .is_empty());
+        return;
+    }
+    // A pipe is not approval; no branch is created without --yes.
+    let denied = invoke(&["apply", plan_id, "--json"]);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("Confirmation requires a terminal"));
+    assert!(git(
+        &repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/sherlock-redacted/"
+        ]
+    )
+    .is_empty());
+
+    // A different finding invalidates the plan, with no mutation.
+    let original_report = fs::read(&report).unwrap();
+    fs::write(&report, "[]").unwrap();
+    let stale = invoke(&["apply", plan_id, "--yes", "--json"]);
+    assert!(!stale.status.success());
+    assert!(git(
+        &repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/sherlock-redacted/"
+        ]
+    )
+    .is_empty());
+    fs::write(&report, original_report).unwrap();
+
+    let applied = invoke(&["apply", plan_id, "--yes", "--json"]);
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let stdout = String::from_utf8(applied.stdout).unwrap();
+    let stderr = String::from_utf8(applied.stderr).unwrap();
+    assert!(!stdout.contains(secret));
+    assert!(!stderr.contains(secret));
+    let result: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["result"]["selected_value_checks_passed"], true);
+    assert!(stderr
+        .lines()
+        .all(|line| serde_json::from_str::<serde_json::Value>(line).is_ok()));
+    assert_eq!(git(&repo, &["symbolic-ref", "HEAD"]), branch);
+    let outputs_before = git(
+        &repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/sherlock-redacted/",
+        ],
+    );
+    assert!(!outputs_before.is_empty());
+    // Apply saved the approved review, so the original accepted-review snapshot
+    // is stale and cannot authorize a second rewrite.
+    let second = invoke(&["apply", plan_id, "--yes", "--json"]);
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("stale"));
+    assert_eq!(
+        outputs_before,
+        git(
+            &repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/heads/sherlock-redacted/"
+            ]
+        )
+    );
 }

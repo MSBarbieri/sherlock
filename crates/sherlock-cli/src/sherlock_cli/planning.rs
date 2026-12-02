@@ -174,6 +174,7 @@ fn create(args: &[String]) -> Result<String, String> {
         conflicting_findings,
         overridden_accepted_reviews,
     });
+    draft.bind_findings(&identified)?;
     draft.validate(
         &repo,
         scanner_name,
@@ -229,7 +230,7 @@ fn show(args: &[String]) -> Result<String, String> {
     Ok(display(&plan, id, json))
 }
 
-fn display(plan: &Plan, id: &str, json: bool) -> String {
+pub(super) fn display(plan: &Plan, id: &str, json: bool) -> String {
     if json {
         return serde_json::to_string_pretty(&serde_json::json!({
             "schema_version": 1, "plan_id": id, "plan": plan,
@@ -259,7 +260,7 @@ mod tests {
     use sherlock_git::RefSnapshot;
 
     #[test]
-    fn review_output_includes_scope_and_does_not_claim_apply_is_available() {
+    fn review_output_includes_scope_and_coverage() {
         let dir = tempfile::tempdir().unwrap();
         let mut plan = Plan::create(
             dir.path(),
@@ -282,7 +283,7 @@ mod tests {
         let human = display(&plan, "identifier", false);
         assert!(human.contains("Unreviewed findings: 2"));
         assert!(human.contains("Conflicting decisions: 1"));
-        assert!(human.contains("cannot yet be applied"));
+        assert!(human.contains("Verification has not run"));
         assert!(!human.contains("sensitive-value"));
         let json: serde_json::Value =
             serde_json::from_str(&display(&plan, "identifier", true)).unwrap();
@@ -290,6 +291,6 @@ mod tests {
         assert!(json["warning"]
             .as_str()
             .unwrap()
-            .contains("cannot yet be applied"));
+            .contains("Verification has not run"));
     }
 }

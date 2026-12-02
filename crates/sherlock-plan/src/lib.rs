@@ -13,7 +13,7 @@ use std::{
     path::Path,
 };
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +32,8 @@ pub struct Plan {
     pub decisions: BTreeMap<String, Review>,
     pub refs: Vec<PlannedRef>,
     pub summary: PlanSummary,
+    /// The complete scan identity set and accepted reviews at planning time.
+    pub finding_reviews: BTreeMap<String, Review>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,7 +103,34 @@ impl Plan {
                 })
                 .collect(),
             summary: PlanSummary::default(),
+            finding_reviews: BTreeMap::new(),
         })
+    }
+
+    /// Bind every finding and its accepted review to the plan, including
+    /// unreviewed findings that do not appear in the proposed decisions.
+    pub fn bind_findings(&mut self, findings: &BTreeMap<String, Finding>) -> Result<(), String> {
+        if findings.is_empty()
+            || findings
+                .keys()
+                .any(|id| id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err("Cannot bind incomplete finding identities".into());
+        }
+        if findings
+            .values()
+            .filter(|f| !f.secret.is_empty())
+            .any(|f| findings.keys().any(|id| id.contains(&f.secret)))
+        {
+            return Err(
+                "Finding metadata contains a detected value and cannot be stored safely".into(),
+            );
+        }
+        self.finding_reviews = findings
+            .iter()
+            .map(|(id, finding)| (id.clone(), finding.review.clone()))
+            .collect();
+        Ok(())
     }
 
     /// Attach review counts derived from the same scan used to create the plan.
@@ -149,6 +178,13 @@ impl Plan {
             || &self.decisions != decisions
         {
             return Err("Investigation changed; create a new plan".into());
+        }
+        let reviews: BTreeMap<_, _> = current_findings
+            .iter()
+            .map(|(id, finding)| (id.clone(), finding.review.clone()))
+            .collect();
+        if self.finding_reviews.is_empty() || self.finding_reviews != reviews {
+            return Err("Findings or accepted reviews changed; create a new plan".into());
         }
         let names: Vec<String> = self.refs.iter().map(|r| r.name.clone()).collect();
         let current = sherlock_git::snapshot_refs(repo, &names)
@@ -223,7 +259,7 @@ mod tests {
         let refs = sherlock_git::snapshot_refs(repo, &[branch]).unwrap();
         let id = "a".repeat(64);
         let decisions = BTreeMap::from([(id.clone(), Review::Redact)]);
-        let plan = Plan::create(
+        let mut plan = Plan::create(
             repo,
             "gitleaks".into(),
             1,
@@ -243,6 +279,7 @@ mod tests {
             review: Review::Unreviewed,
         };
         let findings = BTreeMap::from([(id, finding)]);
+        plan.bind_findings(&findings).unwrap();
         assert!(!serde_json::to_string(&plan)
             .unwrap()
             .contains("sensitive-example"));
@@ -257,6 +294,11 @@ mod tests {
             .is_err());
         assert!(plan
             .validate(repo, "gitleaks", 1, &decisions, &BTreeMap::new())
+            .is_err());
+        let mut changed = findings.clone();
+        changed.values_mut().next().unwrap().review = Review::AcceptedRisk;
+        assert!(plan
+            .validate(repo, "gitleaks", 1, &decisions, &changed)
             .is_err());
         git(
             repo,

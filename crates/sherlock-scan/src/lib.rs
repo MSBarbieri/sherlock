@@ -20,6 +20,13 @@ impl Scanner {
 }
 fn run(program: &str, args: &[&str], dir: Option<&Path>) -> Result<String, String> {
     let mut cmd = Command::new(program);
+    // Scanner subprocesses often invoke Git themselves. Keep their view of
+    // history aligned with the rewrite and exact-value verification.
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+    cmd.env(
+        "GIT_GRAFT_FILE",
+        if cfg!(windows) { "NUL" } else { "/dev/null" },
+    );
     cmd.args(args);
     if let Some(dir) = dir {
         cmd.current_dir(dir);
