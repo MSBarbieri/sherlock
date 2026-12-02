@@ -3311,6 +3311,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sherlock-cli"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sherlock-domain",
+ "sherlock-git",
+ "sherlock-investigation",
+ "sherlock-plan",
+ "sherlock-reviews",
+ "sherlock-scan",
+ "tempfile",
+]
+
+[[package]]
 name = "sherlock-domain"
 version = "0.1.0"
 dependencies = [
@@ -3324,6 +3338,36 @@ version = "0.1.0"
 dependencies = [
  "sherlock-domain",
  "sherlock-rewrite",
+ "tempfile",
+]
+
+[[package]]
+name = "sherlock-investigation"
+version = "0.1.0"
+dependencies = [
+ "directories",
+ "fs2",
+ "getrandom 0.3.4",
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sherlock-domain",
+ "tempfile",
+]
+
+[[package]]
+name = "sherlock-plan"
+version = "0.1.0"
+dependencies = [
+ "directories",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sherlock-domain",
+ "sherlock-git",
+ "sherlock-reviews",
+ "sherlock-scan",
  "tempfile",
 ]
 
