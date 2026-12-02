@@ -13,7 +13,7 @@ use std::{
     path::Path,
 };
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +34,10 @@ pub struct Plan {
     pub summary: PlanSummary,
     /// The complete scan identity set and accepted reviews at planning time.
     pub finding_reviews: BTreeMap<String, Review>,
+    pub finding_evidence: BTreeMap<String, String>,
+    /// Present only for plans prepared with the explicitly selected scanner profile.
+    #[serde(default)]
+    pub pinned_scanner: Option<sherlock_scan::PinnedGitleaksProfile>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,12 +108,30 @@ impl Plan {
                 .collect(),
             summary: PlanSummary::default(),
             finding_reviews: BTreeMap::new(),
+            finding_evidence: BTreeMap::new(),
+            pinned_scanner: None,
         })
+    }
+
+    /// Bind the exact trusted Gitleaks executable and its fixed scanner profile.
+    pub fn bind_scanner(
+        &mut self,
+        profile: sherlock_scan::PinnedGitleaksProfile,
+    ) -> Result<(), String> {
+        if self.scanner != "gitleaks" {
+            return Err("Pinned execution currently requires Gitleaks only".into());
+        }
+        self.pinned_scanner = Some(profile);
+        Ok(())
     }
 
     /// Bind every finding and its accepted review to the plan, including
     /// unreviewed findings that do not appear in the proposed decisions.
-    pub fn bind_findings(&mut self, findings: &BTreeMap<String, Finding>) -> Result<(), String> {
+    pub fn bind_findings(
+        &mut self,
+        findings: &BTreeMap<String, Finding>,
+        evidence: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
         if findings.is_empty()
             || findings
                 .keys()
@@ -117,11 +139,20 @@ impl Plan {
         {
             return Err("Cannot bind incomplete finding identities".into());
         }
-        if findings
-            .values()
-            .filter(|f| !f.secret.is_empty())
-            .any(|f| findings.keys().any(|id| id.contains(&f.secret)))
+        if evidence.len() != findings.len()
+            || findings.keys().any(|id| !evidence.contains_key(id))
+            || evidence
+                .values()
+                .any(|id| id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()))
         {
+            return Err("Cannot bind incomplete scanner evidence fingerprints".into());
+        }
+        if findings.values().filter(|f| !f.secret.is_empty()).any(|f| {
+            findings
+                .keys()
+                .chain(evidence.values())
+                .any(|id| id.contains(&f.secret))
+        }) {
             return Err(
                 "Finding metadata contains a detected value and cannot be stored safely".into(),
             );
@@ -130,6 +161,7 @@ impl Plan {
             .iter()
             .map(|(id, finding)| (id.clone(), finding.review.clone()))
             .collect();
+        self.finding_evidence = evidence.clone();
         Ok(())
     }
 
@@ -154,6 +186,7 @@ impl Plan {
         investigation_revision: u64,
         decisions: &BTreeMap<String, Review>,
         current_findings: &'a BTreeMap<String, Finding>,
+        evidence: &BTreeMap<String, String>,
     ) -> Result<Vec<&'a Finding>, String> {
         if self.version != VERSION
             || !matches!(self.scanner.as_str(), "gitleaks" | "trufflehog" | "both")
@@ -183,7 +216,12 @@ impl Plan {
             .iter()
             .map(|(id, finding)| (id.clone(), finding.review.clone()))
             .collect();
-        if self.finding_reviews.is_empty() || self.finding_reviews != reviews {
+        if self.finding_reviews.is_empty()
+            || self.finding_reviews != reviews
+            || &self.finding_evidence != evidence
+            || evidence.len() != current_findings.len()
+            || current_findings.keys().any(|id| !evidence.contains_key(id))
+        {
             return Err("Findings or accepted reviews changed; create a new plan".into());
         }
         let names: Vec<String> = self.refs.iter().map(|r| r.name.clone()).collect();
@@ -279,26 +317,38 @@ mod tests {
             review: Review::Unreviewed,
         };
         let findings = BTreeMap::from([(id, finding)]);
-        plan.bind_findings(&findings).unwrap();
+        let evidence = BTreeMap::from([("a".repeat(64), "b".repeat(64))]);
+        plan.bind_findings(&findings, &evidence).unwrap();
         assert!(!serde_json::to_string(&plan)
             .unwrap()
             .contains("sensitive-example"));
         assert_eq!(
-            plan.validate(repo, "gitleaks", 1, &decisions, &findings)
+            plan.validate(repo, "gitleaks", 1, &decisions, &findings, &evidence)
                 .unwrap()
                 .len(),
             1
         );
         assert!(plan
-            .validate(repo, "gitleaks", 2, &decisions, &findings)
+            .validate(repo, "gitleaks", 2, &decisions, &findings, &evidence)
             .is_err());
         assert!(plan
-            .validate(repo, "gitleaks", 1, &decisions, &BTreeMap::new())
+            .validate(repo, "gitleaks", 1, &decisions, &BTreeMap::new(), &evidence)
             .is_err());
         let mut changed = findings.clone();
         changed.values_mut().next().unwrap().review = Review::AcceptedRisk;
         assert!(plan
-            .validate(repo, "gitleaks", 1, &decisions, &changed)
+            .validate(repo, "gitleaks", 1, &decisions, &changed, &evidence)
+            .is_err());
+        let changed_evidence = BTreeMap::from([("a".repeat(64), "c".repeat(64))]);
+        assert!(plan
+            .validate(
+                repo,
+                "gitleaks",
+                1,
+                &decisions,
+                &findings,
+                &changed_evidence
+            )
             .is_err());
         git(
             repo,
@@ -314,7 +364,7 @@ mod tests {
             ],
         );
         assert!(plan
-            .validate(repo, "gitleaks", 1, &decisions, &findings)
+            .validate(repo, "gitleaks", 1, &decisions, &findings, &evidence)
             .is_err());
     }
 }

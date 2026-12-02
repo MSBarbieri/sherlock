@@ -9,8 +9,10 @@ use std::{
 };
 
 #[path = "sherlock_cli/apply.rs"]
-#[allow(dead_code)] // Disabled until plans bind scanner configuration.
+#[allow(dead_code)] // Apply remains gated until Git execution is isolated.
 mod apply_cli;
+#[path = "sherlock_cli/plan_store.rs"]
+mod plan_store;
 #[path = "sherlock_cli/planning.rs"]
 mod planning;
 #[path = "sherlock_cli/skill.rs"]
@@ -19,23 +21,29 @@ mod skill;
 const HELP: &str = "\
 Sherlock CLI
 
-Usage: sherlock-cli scan [--repo PATH] [--scanner gitleaks|trufflehog|both] [--json] [--explicit]
-       sherlock-cli propose --id ID --decision redact|false-positive|accepted-risk|unreviewed [--repo PATH] [--json]
-       sherlock-cli plan create --ref FULL_REF [--ref FULL_REF ...] [--repo PATH] [--json]
+Usage: sherlock-cli scan [--repo PATH] [--scanner gitleaks|trufflehog|both] [--scanner-binary PATH --git-binary PATH] [--json] [--explicit]
+       sherlock-cli propose --id ID --decision redact|false-positive|accepted-risk|unreviewed [--repo PATH] [--scanner-binary PATH --git-binary PATH] [--json]
+       sherlock-cli plan create --ref FULL_REF [--ref FULL_REF ...] [--repo PATH] [--scanner-binary PATH --git-binary PATH] [--json]
+       sherlock-cli apply PLAN_ID --scanner-binary PATH --git-binary PATH [--repo PATH] [--yes] [--acknowledge-conflicts] [--json]
        sherlock-cli plan show PLAN_ID [--json]
+       sherlock-cli plan list [--repo PATH] [--json]
+       sherlock-cli plan delete PLAN_ID [--repo PATH] [--json]
        sherlock-cli skill
        sherlock-cli skill install --project|--global
 
 Scan committed repository history with installed scanners. Detected values are masked
 by default. --explicit reveals values in this command's output, including JSON.
 Paths and other metadata can also be sensitive. Findings are not persisted by scan.
-CLI apply is not yet available; scanner configuration validation remains incomplete.
+Pinned Gitleaks uses built-in rules only and excludes repository custom rules and
+ignore files. CLI apply remains unavailable while Git configuration is isolated.
 ";
 
 #[derive(Default)]
 struct Options {
     repo: Option<PathBuf>,
     scanner: Option<Scanner>,
+    scanner_binary: Option<PathBuf>,
+    git_binary: Option<PathBuf>,
     json: bool,
     explicit: bool,
 }
@@ -59,6 +67,24 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     Some("both") => Scanner::Both,
                     _ => return Err("--scanner requires gitleaks, trufflehog, or both".into()),
                 });
+            }
+            "--scanner-binary" => {
+                i += 1;
+                if opts.scanner_binary.is_some() {
+                    return Err("Scanner binary specified more than once".into());
+                }
+                opts.scanner_binary = Some(PathBuf::from(
+                    args.get(i).ok_or("--scanner-binary requires a path")?,
+                ));
+            }
+            "--git-binary" => {
+                i += 1;
+                if opts.git_binary.is_some() {
+                    return Err("Git binary specified more than once".into());
+                }
+                opts.git_binary = Some(PathBuf::from(
+                    args.get(i).ok_or("--git-binary requires a path")?,
+                ));
             }
             _ => return Err("Unknown argument. Run sherlock-cli --help for usage.".into()),
         }
@@ -198,7 +224,8 @@ fn main() -> ExitCode {
     }
     let json = args.iter().any(|a| a == "--json");
     if args[0] == "apply" {
-        let message = "Apply is not yet available: scanner configuration cannot yet be validated against the plan.";
+        let message =
+            "Apply is not yet available: scanner Git configuration cannot yet be isolated.";
         if json {
             eprintln!(
                 "{}",
@@ -252,7 +279,10 @@ fn main() -> ExitCode {
                     i += 2;
                 } else {
                     opts_args.push(args[i].clone());
-                    if args[i] == "--repo" {
+                    if args[i] == "--repo"
+                        || args[i] == "--scanner-binary"
+                        || args[i] == "--git-binary"
+                    {
                         i += 1;
                         opts_args.push(args.get(i).ok_or("--repo requires a path")?.clone());
                     }
@@ -260,6 +290,9 @@ fn main() -> ExitCode {
                 }
             }
             let opts = parse(&opts_args)?;
+            if opts.scanner_binary.is_some() != opts.git_binary.is_some() {
+                return Err("Pinned scans require both --scanner-binary and --git-binary.".into());
+            }
             if opts.explicit || opts.scanner.is_some() {
                 return Err("Proposal uses the scanner from the saved investigation.".into());
             }
@@ -281,8 +314,22 @@ fn main() -> ExitCode {
                 Some("both") => Scanner::Both,
                 _ => return Err("Scan the repository before proposing a decision.".into()),
             };
-            let findings = sherlock_scan::scan(&repo, scanner)
-                .map_err(|_| "Scan failed; proposal was not saved.")?;
+            let findings = match opts.scanner_binary.as_deref() {
+                Some(path) if scanner == Scanner::Gitleaks => {
+                    sherlock_scan::PinnedGitleaks::from_binaries(
+                        path,
+                        opts.git_binary.as_deref().unwrap(),
+                    )
+                    .and_then(|scanner| scanner.scan(&repo))
+                }
+                Some(_) => {
+                    return Err(
+                        "Pinned proposals require saved Gitleaks-only scanner selection.".into(),
+                    )
+                }
+                None => sherlock_scan::scan(&repo, scanner),
+            }
+            .map_err(|_| "Scan failed; proposal was not saved.")?;
             let mut matching = Vec::new();
             for finding in &findings {
                 match store.identify(finding) {
@@ -305,11 +352,16 @@ fn main() -> ExitCode {
                 .propose_if_revision(matching[0], review, state.revision)
                 .map_err(|_| "Investigation changed or proposal could not be saved.")?;
             return if opts.json {
-                Ok(serde_json::json!({"schema_version":1,"id":id,"proposal":decision}).to_string())
+                Ok(serde_json::json!({"schema_version":1,"id":id,"proposal":decision,"scanner_profile":if opts.scanner_binary.is_some() {"pinned_gitleaks_builtin_only"} else {"standard"}}).to_string())
             } else {
                 Ok(format!(
-                    "Saved proposal for {id}: {}",
-                    decision.unwrap_or("")
+                    "Saved proposal for {id}: {} (scanner profile: {})",
+                    decision.unwrap_or(""),
+                    if opts.scanner_binary.is_some() {
+                        "pinned Gitleaks built-in rules only"
+                    } else {
+                        "standard"
+                    }
                 ))
             };
         }
@@ -317,8 +369,18 @@ fn main() -> ExitCode {
             return Err("Unknown command. Run sherlock-cli --help for usage.".into());
         }
         let opts = parse(&args[1..])?;
+        if opts.scanner_binary.is_some() != opts.git_binary.is_some() {
+            return Err("Pinned scans require both --scanner-binary and --git-binary.".into());
+        }
         let repo = repository(opts.repo.as_deref())?;
-        let scanner = scanner_or_default(opts.scanner)?;
+        let scanner = if opts.scanner_binary.is_some() {
+            if opts.scanner.is_some() && opts.scanner != Some(Scanner::Gitleaks) {
+                return Err("Pinned scans support Gitleaks only.".into());
+            }
+            Scanner::Gitleaks
+        } else {
+            scanner_or_default(opts.scanner)?
+        };
         let store =
             InvestigationStore::standard(&repo).map_err(|_| "Could not open investigation.")?;
         let current = store.load().map_err(|_| "Could not load investigation.")?;
@@ -328,7 +390,15 @@ fn main() -> ExitCode {
             Scanner::Both => "both",
         };
         // Scanner stderr and parser errors may contain secrets: do not echo them.
-        let mut findings = sherlock_scan::scan(&repo, scanner).map_err(|_| {
+        let mut findings = match opts.scanner_binary.as_deref() {
+            Some(path) => sherlock_scan::PinnedGitleaks::from_binaries(
+                path,
+                opts.git_binary.as_deref().unwrap(),
+            )
+            .and_then(|scanner| scanner.scan(&repo)),
+            None => sherlock_scan::scan(&repo, scanner),
+        }
+        .map_err(|_| {
             format!(
                 "{} scan failed. Check scanner installation and repository access.",
                 scanner.label()
@@ -357,14 +427,27 @@ fn main() -> ExitCode {
         } else {
             current
         };
-        Ok(render(
+        let rendered = render(
             &findings,
             scanner,
             opts.explicit,
             opts.json,
             &ids,
             &state.proposals,
-        ))
+        );
+        if opts.scanner_binary.is_some() {
+            let warning = "Pinned Gitleaks uses built-in rules only; repository custom rules and ignore files are excluded. Trusted direct scanner and Git binaries are snapshotted. Source clone configuration, Git helpers and runtime remain trust boundaries. Private mirrors contain sensitive history and can remain after abrupt termination.";
+            if opts.json {
+                let mut value: serde_json::Value =
+                    serde_json::from_str(&rendered).map_err(|_| "Could not encode scan output")?;
+                value["scanner_profile_warning"] = serde_json::Value::String(warning.into());
+                Ok(value.to_string())
+            } else {
+                Ok(format!("{warning}\n{rendered}"))
+            }
+        } else {
+            Ok(rendered)
+        }
     })();
     match result {
         Ok(output) => {

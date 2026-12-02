@@ -22,7 +22,166 @@ fn masked_scan_proposal_and_plan_survive_separate_invocations() {
 }
 
 #[test]
-#[ignore = "apply is disabled until scanner configuration validation is implemented"]
+#[ignore = "requires SHERLOCK_REAL_GITLEAKS and SHERLOCK_REAL_GIT pointing to trusted direct executables"]
+fn pinned_real_scanner_plan_preview() {
+    pinned_real_scanner_workflow(false);
+}
+
+#[test]
+#[ignore = "requires CLI apply enabled and trusted direct scanner and Git executables"]
+fn pinned_real_scanner_plan_and_apply() {
+    pinned_real_scanner_workflow(true);
+}
+
+fn pinned_real_scanner_workflow(exercise_apply: bool) {
+    let scanner = std::env::var("SHERLOCK_REAL_GITLEAKS").unwrap();
+    let git_binary = std::env::var("SHERLOCK_REAL_GIT").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    git(&repo, &["init", "-q"]);
+    let secret = "ghp_tN3h8Jq1Mx9P0c7bR6wV5e4Y2uI1oA9sD8fG";
+    fs::write(
+        repo.join("credentials.txt"),
+        format!("GITHUB_TOKEN={secret} #gitleaks:allow\n"),
+    )
+    .unwrap();
+    fs::write(repo.join(".gitleaks.toml"), "not = [ valid toml").unwrap();
+    git(&repo, &["add", "credentials.txt", ".gitleaks.toml"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    );
+    let branch = git(&repo, &["symbolic-ref", "HEAD"]);
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sherlock-cli"))
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("GITLEAKS_CONFIG_TOML", "invalid = [toml")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let run = |args: &[&str]| {
+        let output = invoke(args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(secret));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let scan = run(&[
+        "scan",
+        "--scanner-binary",
+        &scanner,
+        "--git-binary",
+        &git_binary,
+        "--json",
+    ]);
+    let id = scan["findings"][0]["id"].as_str().unwrap();
+    run(&[
+        "propose",
+        "--id",
+        id,
+        "--decision",
+        "redact",
+        "--scanner-binary",
+        &scanner,
+        "--git-binary",
+        &git_binary,
+        "--json",
+    ]);
+    let plan = run(&[
+        "plan",
+        "create",
+        "--ref",
+        &branch,
+        "--scanner-binary",
+        &scanner,
+        "--git-binary",
+        &git_binary,
+        "--json",
+    ]);
+    let id = plan["plan_id"].as_str().unwrap();
+    if !exercise_apply {
+        let gated = invoke(&[
+            "apply",
+            id,
+            "--scanner-binary",
+            &scanner,
+            "--git-binary",
+            &git_binary,
+            "--yes",
+            "--json",
+        ]);
+        assert!(!gated.status.success());
+        assert!(String::from_utf8_lossy(&gated.stderr).contains("not yet available"));
+        return;
+    }
+    let denied = invoke(&[
+        "apply",
+        id,
+        "--scanner-binary",
+        &scanner,
+        "--git-binary",
+        &git_binary,
+        "--json",
+    ]);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("Confirmation requires a terminal"));
+    let wrong_binary = invoke(&[
+        "apply",
+        id,
+        "--scanner-binary",
+        "/bin/echo",
+        "--git-binary",
+        &git_binary,
+        "--yes",
+        "--json",
+    ]);
+    assert!(!wrong_binary.status.success());
+    assert!(
+        String::from_utf8_lossy(&wrong_binary.stderr).contains("Scanner binary or profile changed")
+    );
+    assert!(git(
+        &repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/sherlock-redacted/"
+        ]
+    )
+    .is_empty());
+    let result = run(&[
+        "apply",
+        id,
+        "--scanner-binary",
+        &scanner,
+        "--git-binary",
+        &git_binary,
+        "--yes",
+        "--json",
+    ]);
+    assert_eq!(result["result"]["selected_value_checks_passed"], true);
+    assert_eq!(git(&repo, &["symbolic-ref", "HEAD"]), branch);
+}
+
+#[test]
+#[ignore = "legacy script fixture is not a trusted native scanner; use the real scanner test"]
 fn apply_revalidates_requires_approval_and_reports_progress() {
     workflow(true);
 }
@@ -105,7 +264,7 @@ fn workflow(exercise_apply: bool) {
     if !exercise_apply {
         let disabled = invoke(&["apply", plan_id, "--yes", "--json"]);
         assert!(!disabled.status.success());
-        assert!(String::from_utf8_lossy(&disabled.stderr).contains("scanner configuration"));
+        assert!(String::from_utf8_lossy(&disabled.stderr).contains("not yet available"));
         assert!(git(
             &repo,
             &[
@@ -115,6 +274,14 @@ fn workflow(exercise_apply: bool) {
             ]
         )
         .is_empty());
+        let listed = run(&["plan", "list", "--json"]);
+        assert_eq!(listed["plans"], serde_json::json!([plan_id]));
+        let deleted = run(&["plan", "delete", plan_id, "--json"]);
+        assert_eq!(deleted["deleted_plan_id"], plan_id);
+        assert_eq!(
+            run(&["plan", "list", "--json"])["plans"],
+            serde_json::json!([])
+        );
         return;
     }
     // A pipe is not approval; no branch is created without --yes.

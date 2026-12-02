@@ -15,6 +15,7 @@ pub fn run(args: &[String]) -> Result<String, String> {
     match command.as_str() {
         "create" => create(rest),
         "show" => show(rest),
+        "list" | "delete" => super::plan_store::run(command, rest),
         _ => Err("Use plan create or plan show.".into()),
     }
 }
@@ -22,17 +23,27 @@ pub fn run(args: &[String]) -> Result<String, String> {
 fn create(args: &[String]) -> Result<String, String> {
     let mut selected = Vec::new();
     let mut repo = None;
+    let mut scanner_binary = None;
+    let mut git_binary = None;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json = true,
-            "--repo" | "--ref" => {
+            "--repo" | "--ref" | "--scanner-binary" | "--git-binary" => {
                 let value = args
                     .get(i + 1)
                     .ok_or("A plan option is missing its value.")?;
                 if args[i] == "--repo" {
                     repo = Some(PathBuf::from(value));
+                } else if args[i] == "--scanner-binary" {
+                    if scanner_binary.replace(PathBuf::from(value)).is_some() {
+                        return Err("Scanner binary specified more than once.".into());
+                    }
+                } else if args[i] == "--git-binary" {
+                    if git_binary.replace(PathBuf::from(value)).is_some() {
+                        return Err("Git binary specified more than once.".into());
+                    }
                 } else {
                     selected.push(value.clone());
                 }
@@ -41,6 +52,9 @@ fn create(args: &[String]) -> Result<String, String> {
             _ => return Err("Unknown plan create option.".into()),
         }
         i += 1;
+    }
+    if scanner_binary.is_some() != git_binary.is_some() {
+        return Err("Pinned plans require both --scanner-binary and --git-binary.".into());
     }
     if selected.is_empty() {
         return Err("Select at least one full branch ref with --ref.".into());
@@ -75,8 +89,22 @@ fn create(args: &[String]) -> Result<String, String> {
         _ => return Err("Invalid saved scanner selection.".into()),
     };
     // Do not forward scanner output or stderr; they may contain secrets.
-    let mut findings =
-        sherlock_scan::scan(&repo, scanner).map_err(|_| "Scan failed; plan was not created.")?;
+    let pinned = match scanner_binary {
+        Some(path) if scanner == Scanner::Gitleaks => Some(
+            sherlock_scan::PinnedGitleaks::from_binaries(&path, git_binary.as_deref().unwrap())
+                .map_err(|_| "Could not pin the selected trusted direct Gitleaks binary.")?,
+        ),
+        Some(_) => return Err(
+            "Pinned plans currently support Gitleaks only; select it with scan --scanner gitleaks."
+                .into(),
+        ),
+        None => None,
+    };
+    let mut findings = match &pinned {
+        Some(scanner) => scanner.scan(&repo),
+        None => sherlock_scan::scan(&repo, scanner),
+    }
+    .map_err(|_| "Scan failed; plan was not created.")?;
     sherlock_reviews::ReviewStore::standard()
         .and_then(|store| store.restore(&repo, &mut findings))
         .map_err(|_| "Could not restore accepted desktop reviews.")?;
@@ -135,6 +163,19 @@ fn create(args: &[String]) -> Result<String, String> {
         &snapshots,
         &values,
     )?;
+    if let Some(scanner) = &pinned {
+        if values.iter().any(|value| {
+            scanner.profile().profile.contains(value)
+                || scanner.profile().executable_sha256.contains(value)
+                || scanner.profile().git_sha256.contains(value)
+        }) {
+            return Err(
+                "Scanner profile metadata contains a detected value and cannot be stored safely."
+                    .into(),
+            );
+        }
+        draft.bind_scanner(scanner.profile().clone())?;
+    }
     let redacted_values: Vec<&str> = initial
         .proposals
         .iter()
@@ -174,13 +215,23 @@ fn create(args: &[String]) -> Result<String, String> {
         conflicting_findings,
         overridden_accepted_reviews,
     });
-    draft.bind_findings(&identified)?;
+    let evidence: BTreeMap<String, String> = identified
+        .iter()
+        .map(|(id, finding)| {
+            store
+                .evidence_fingerprint(finding)
+                .map(|fingerprint| (id.clone(), fingerprint))
+        })
+        .collect::<Result<_, _>>()
+        .map_err(|_| "Could not fingerprint scanner evidence.")?;
+    draft.bind_findings(&identified, &evidence)?;
     draft.validate(
         &repo,
         scanner_name,
         next_revision,
         &initial.proposals,
         &identified,
+        &evidence,
     )?;
     let current = if initial.refs == selected {
         store
@@ -204,6 +255,7 @@ fn create(args: &[String]) -> Result<String, String> {
         current.revision,
         &current.proposals,
         &identified,
+        &evidence,
     )?;
     let id = PlanStore::standard()
         .and_then(|s| s.save(&draft))
@@ -231,10 +283,15 @@ fn show(args: &[String]) -> Result<String, String> {
 }
 
 pub(super) fn display(plan: &Plan, id: &str, json: bool) -> String {
+    let capability = if plan.pinned_scanner.is_some() {
+        "Pinned Gitleaks uses built-in rules only: repository custom rules and ignore files are excluded. Trusted direct scanner and Git binaries are snapshotted; source clone configuration, Git helpers and runtime remain trust boundaries. Private mirrors contain sensitive history and can remain after abrupt termination. CLI apply remains unavailable."
+    } else {
+        "This plan is a preview only. An isolated preview requires --scanner-binary and --git-binary pointing to trusted direct binaries. CLI apply remains unavailable."
+    };
     if json {
         return serde_json::to_string_pretty(&serde_json::json!({
             "schema_version": 1, "plan_id": id, "plan": plan,
-            "warning": "Plan metadata may be sensitive. Exact values selected for redaction affect all supported history on selected branches. Verification has not run. This preview cannot yet be applied by the CLI."
+            "warning": format!("Plan metadata may be sensitive. Exact values selected for redaction affect all supported history on selected branches. Verification has not run. {capability}")
         })).expect("plan is serializable");
     }
     let mut output = format!(
@@ -249,8 +306,36 @@ pub(super) fn display(plan: &Plan, id: &str, json: bool) -> String {
         output.push_str(&format!("  {id} · {}\n", decision.label()));
     }
     output.push_str(&format!("\nUnreviewed findings: {}\nUnavailable findings: {}\nConflicting decisions: {}\nAccepted reviews changed by proposals: {}\n", plan.summary.unreviewed_findings, plan.summary.unavailable_findings, plan.summary.conflicting_findings, plan.summary.overridden_accepted_reviews));
-    output.push_str("\nRedact replaces each selected exact value throughout supported history on every selected branch. Conflicting decisions may still be affected. Verification has not run. This preview cannot yet be applied by the CLI. Plan metadata may be sensitive.\n");
+    output.push_str(&format!("\nRedact replaces each selected exact value throughout supported history on every selected branch. Conflicting decisions may still be affected. Verification has not run. Plan metadata may be sensitive. {capability}\n"));
     output
+}
+
+/// Render evidence from a freshly validated scan; never persist scanner fields.
+pub(super) fn finding_details(
+    plan: &Plan,
+    findings: &BTreeMap<String, Finding>,
+) -> Vec<serde_json::Value> {
+    let known: Vec<&str> = findings
+        .values()
+        .map(|f| f.secret.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let redact: Vec<&str> = findings
+        .iter()
+        .filter(|(id, _)| plan.decisions.get(*id) == Some(&sherlock_domain::Review::Redact))
+        .map(|(_, f)| f.secret.as_str())
+        .collect();
+    findings.iter().map(|(id, finding)| {
+        let proposed = plan.decisions.get(id);
+        let effective = proposed.unwrap_or(&finding.review);
+        serde_json::json!({
+            "id": super::mask(id, &known), "scanner": super::mask(finding.scanner, &known),
+            "rule": super::mask(&finding.rule, &known), "path": super::mask(&finding.file, &known),
+            "line": super::mask(&finding.line, &known), "commit": super::mask(&finding.commit, &known),
+            "accepted": finding.review.label(), "proposed": proposed.map(|review| review.label()),
+            "conflict": redact.contains(&finding.secret.as_str()) && matches!(effective, sherlock_domain::Review::FalsePositive | sherlock_domain::Review::AcceptedRisk),
+        })
+    }).collect()
 }
 
 #[cfg(test)]

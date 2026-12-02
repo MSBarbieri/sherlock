@@ -1,13 +1,10 @@
 //! Experimental apply orchestration; it is not exposed by the CLI.
-//!
-//! Plans do not yet pin the effective scanner executable and configuration.
-//! Do not expose this as a production apply workflow until that gap is resolved.
+//! Repository-local Git configuration is not yet isolated from scanning.
 //! Callers must obtain explicit approval before invoking it.
 use crate::Plan;
 use serde::Serialize;
 use sherlock_domain::{Finding, Review};
 use sherlock_git::RefSnapshot;
-use sherlock_scan::Scanner;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -44,6 +41,33 @@ pub struct ApplyResult {
     pub operation_record_saved: bool,
 }
 
+/// Publication can be uncertain after Git receives a ref transaction. Keep
+/// the intended output names so callers can inspect them before retrying.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ApplyFailure {
+    BeforePublication { message: String },
+    PublicationUnknown { intended_refs: Vec<RecoveryRef> },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecoveryRef {
+    pub name: String,
+    pub tip: String,
+}
+
+impl From<String> for ApplyFailure {
+    fn from(message: String) -> Self {
+        Self::BeforePublication { message }
+    }
+}
+
+impl From<&str> for ApplyFailure {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
 /// Progress contains no repository metadata or secret values.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "stage", rename_all = "snake_case")]
@@ -63,9 +87,11 @@ pub struct ApplyInput<'a> {
     pub plan: &'a Plan,
     pub expected_plan_id: &'a str,
     pub scanner: &'a str,
+    pub pinned_scanner: &'a sherlock_scan::PinnedGitleaks,
     pub investigation_revision: u64,
     pub decisions: &'a BTreeMap<String, Review>,
     pub current_findings: &'a BTreeMap<String, Finding>,
+    pub current_evidence: &'a BTreeMap<String, String>,
     pub reviews: &'a sherlock_reviews::ReviewTransaction<'a>,
     pub conflicts_acknowledged: bool,
 }
@@ -119,11 +145,18 @@ fn preflight(repo: &Path) -> Result<(), String> {
 pub fn apply(
     input: ApplyInput<'_>,
     mut progress: impl FnMut(Progress),
-) -> Result<ApplyResult, String> {
+) -> Result<ApplyResult, ApplyFailure> {
     progress(Progress::Validating);
     let id = input.plan.identifier()?;
     if input.expected_plan_id != id {
         return Err("Plan identifier does not match approval".into());
+    }
+    if input.plan.pinned_scanner.as_ref() != Some(input.pinned_scanner.profile())
+        || input.scanner != "gitleaks"
+    {
+        return Err(
+            "Plan requires the same trusted direct Gitleaks binary and pinned profile".into(),
+        );
     }
     preflight(input.repo)?;
     let mut restored: Vec<Finding> = input.current_findings.values().cloned().collect();
@@ -143,6 +176,7 @@ pub fn apply(
         input.investigation_revision,
         input.decisions,
         &current,
+        input.current_evidence,
     )?;
     let values: Vec<&str> = findings
         .iter()
@@ -175,12 +209,6 @@ pub fn apply(
     }) {
         return Err("Plan metadata contains a detected value".into());
     }
-    let scanner = match input.scanner {
-        "gitleaks" => Scanner::Gitleaks,
-        "trufflehog" => Scanner::TruffleHog,
-        "both" => Scanner::Both,
-        _ => return Err("Unsupported scanner".into()),
-    };
     let refs: Vec<RefSnapshot> = input
         .plan
         .refs
@@ -193,14 +221,26 @@ pub fn apply(
     let selected: Vec<Finding> = findings.into_iter().cloned().collect();
     progress(Progress::Rewriting);
     // Git errors may include repository-controlled or scanner output; do not emit them.
+    let known_before_rewrite: Vec<String> = current
+        .values()
+        .filter(|finding| !finding.secret.is_empty())
+        .map(|finding| finding.secret.clone())
+        .collect();
     let prepared = sherlock_git::apply_review_locally_reported(input.repo, &selected, &refs)
         .map_err(|error| match error {
-            sherlock_git::ApplyError::BeforePublication(_) => {
-                "Rewrite failed before publishing output branches".to_owned()
-            }
-            sherlock_git::ApplyError::PublicationUnknown { .. } => {
-                "Rewrite publication outcome is unknown; inspect the repository before retrying"
-                    .to_owned()
+            sherlock_git::ApplyError::BeforePublication(_) => ApplyFailure::BeforePublication {
+                message: "Rewrite failed before publishing output branches".to_owned(),
+            },
+            sherlock_git::ApplyError::PublicationUnknown { intended_refs } => {
+                ApplyFailure::PublicationUnknown {
+                    intended_refs: intended_refs
+                        .into_iter()
+                        .map(|entry| RecoveryRef {
+                            name: mask_values(&entry.name, &known_before_rewrite),
+                            tip: mask_values(&entry.tip, &known_before_rewrite),
+                        })
+                        .collect(),
+                }
             }
         })?;
     let operation_record_saved = matches!(
@@ -258,7 +298,7 @@ pub fn apply(
         let scan = output_ref
             .name
             .strip_prefix("refs/heads/")
-            .and_then(|name| sherlock_scan::scan_branch(input.repo, name, scanner).ok());
+            .and_then(|name| input.pinned_scanner.scan_branch(input.repo, name).ok());
         let (scanner_check, scanner_findings, scanner_exact_matches) = match scan {
             Some(result) if result.tip == output_ref.tip => {
                 let matches = result
@@ -431,6 +471,7 @@ mod tests {
         let id = "b".repeat(64);
         let decisions = BTreeMap::from([(id.clone(), Review::Redact)]);
         let findings = BTreeMap::from([(id, finding)]);
+        let evidence = BTreeMap::from([("b".repeat(64), "c".repeat(64))]);
         let mut plan = Plan::create(
             repo,
             "gitleaks".into(),
@@ -440,7 +481,10 @@ mod tests {
             &[secret],
         )
         .unwrap();
-        plan.bind_findings(&findings).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let scanner = sherlock_scan::PinnedGitleaks::from_binaries(&exe, &exe).unwrap();
+        plan.bind_scanner(scanner.profile().clone()).unwrap();
+        plan.bind_findings(&findings, &evidence).unwrap();
         let plan_id = plan.identifier().unwrap();
         let reviews = sherlock_reviews::ReviewStore::at(repo.join("reviews.json"));
         let tx = reviews.transaction().unwrap();
@@ -451,9 +495,11 @@ mod tests {
                 plan: &plan,
                 expected_plan_id: &plan_id,
                 scanner: "gitleaks",
+                pinned_scanner: &scanner,
                 investigation_revision: 1,
                 decisions: &decisions,
                 current_findings: &findings,
+                current_evidence: &evidence,
                 reviews: &tx,
                 conflicts_acknowledged: false,
             },

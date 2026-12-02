@@ -3,6 +3,11 @@ use serde_json::Value;
 use sherlock_domain::{merge_findings, Finding, Review, ScannerReport};
 use std::{path::Path, process::Command};
 
+mod isolated;
+pub use isolated::IsolatedRepo;
+mod pinned;
+pub use pinned::{PinnedGitleaks, PinnedGitleaksProfile};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scanner {
     Gitleaks,
@@ -18,8 +23,7 @@ impl Scanner {
         }
     }
 }
-fn run(program: &str, args: &[&str], dir: Option<&Path>) -> Result<String, String> {
-    let mut cmd = Command::new(program);
+fn isolate_git_history(cmd: &mut Command) -> Result<(), String> {
     // Scanner subprocesses often invoke Git themselves. Keep their view of
     // history aligned with the rewrite and exact-value verification.
     cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
@@ -27,6 +31,31 @@ fn run(program: &str, args: &[&str], dir: Option<&Path>) -> Result<String, Strin
         "GIT_GRAFT_FILE",
         if cfg!(windows) { "NUL" } else { "/dev/null" },
     );
+    // Git emits graft deprecation advice even for the null graft file.
+    // Gitleaks interprets Git stderr as a scan error while still returning
+    // exit status zero; suppress the advice without discarding existing config.
+    let count = match std::env::var("GIT_CONFIG_COUNT") {
+        Ok(value) => value
+            .parse::<usize>()
+            .map_err(|_| "Invalid Git configuration environment")?,
+        Err(std::env::VarError::NotPresent) => 0,
+        Err(_) => return Err("Invalid Git configuration environment".into()),
+    };
+    let next = count
+        .checked_add(1)
+        .ok_or("Invalid Git configuration environment")?;
+    cmd.env("GIT_CONFIG_COUNT", next.to_string());
+    cmd.env(
+        format!("GIT_CONFIG_KEY_{count}"),
+        "advice.graftFileDeprecated",
+    );
+    cmd.env(format!("GIT_CONFIG_VALUE_{count}"), "false");
+    Ok(())
+}
+
+fn run(program: &str, args: &[&str], dir: Option<&Path>) -> Result<String, String> {
+    let mut cmd = Command::new(program);
+    isolate_git_history(&mut cmd)?;
     cmd.args(args);
     if let Some(dir) = dir {
         cmd.current_dir(dir);
@@ -34,6 +63,11 @@ fn run(program: &str, args: &[&str], dir: Option<&Path>) -> Result<String, Strin
     let output = cmd
         .output()
         .map_err(|e| format!("Could not start {program}: {e}"))?;
+    // Gitleaks can report a Git failure on stderr yet exit successfully even
+    // when no commits were scanned. Its callers select error-only logging.
+    if args.contains(&"--report-path") && !output.stderr.is_empty() {
+        return Err("Gitleaks reported a scanner error".into());
+    }
     if !output.status.success() {
         return Err(format!(
             "{program} failed: {}",
@@ -77,6 +111,8 @@ pub fn scan(repo: &Path, scanner: Scanner) -> Result<Vec<Finding>, String> {
                 "--exit-code",
                 "0",
                 "--no-banner",
+                "--log-level",
+                "error",
             ],
             None,
         )?;
@@ -160,6 +196,8 @@ fn scan_branch_with(
                 "--exit-code",
                 "0",
                 "--no-banner",
+                "--log-level",
+                "error",
                 "--log-opts",
                 &tip,
             ],
@@ -253,6 +291,18 @@ fn parse_trufflehog(output: &str) -> Result<Vec<Finding>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn rejects_gitleaks_error_output_even_with_success_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("scanner");
+        std::fs::write(&fake, "#!/bin/sh\necho synthetic-secret >&2\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let error = run(fake.to_str().unwrap(), &["--report-path", "unused"], None).unwrap_err();
+        assert!(!error.contains("synthetic-secret"));
+        assert!(error.contains("scanner error"));
+    }
     #[test]
     fn normalizes_scanner_formats_without_losing_evidence() {
         let a = parse_gitleaks(r#"[{"RuleID":"rule-a","File":"a.env","Commit":"abcd","StartLine":4,"Secret":"secret"}]"#).unwrap();

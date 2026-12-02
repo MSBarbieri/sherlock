@@ -166,6 +166,35 @@ impl InvestigationStore {
         self.identity(&self.key()?, finding)
     }
 
+    fn evidence_identity(&self, key: &[u8; 32], finding: &Finding) -> Result<String, String> {
+        let mut mac =
+            HmacSha256::new_from_slice(key).map_err(|_| "Invalid investigation identity key")?;
+        mac.update(b"sherlock-finding-evidence-v1\0");
+        for part in [finding.scanner.as_bytes(), finding.rule.as_bytes()] {
+            mac.update(&(part.len() as u64).to_be_bytes());
+            mac.update(part);
+        }
+        for report in &finding.evidence {
+            let raw = serde_json::to_vec(&report.raw)
+                .map_err(|_| "Could not fingerprint scanner evidence")?;
+            for part in [
+                report.scanner.as_bytes(),
+                report.rule.as_bytes(),
+                raw.as_slice(),
+            ] {
+                mac.update(&(part.len() as u64).to_be_bytes());
+                mac.update(part);
+            }
+        }
+        Ok(hex(&mac.finalize().into_bytes()))
+    }
+
+    /// Keyed fingerprint of scanner metadata and raw evidence; does not expose it.
+    pub fn evidence_fingerprint(&self, finding: &Finding) -> Result<String, String> {
+        let _lock = self.lock()?;
+        self.evidence_identity(&self.key()?, finding)
+    }
+
     fn read_state(&self) -> Result<Investigation, String> {
         let path = self.directory.join("state.json");
         match fs::read(path) {
@@ -197,12 +226,17 @@ impl InvestigationStore {
         operation: impl FnOnce(
             &Investigation,
             &dyn Fn(&Finding) -> Result<String, String>,
+            &dyn Fn(&Finding) -> Result<String, String>,
         ) -> Result<T, String>,
     ) -> Result<T, String> {
         let _lock = self.lock()?;
         let key = self.key()?;
         let state = self.read_state()?;
-        operation(&state, &|finding| self.identity(&key, finding))
+        operation(
+            &state,
+            &|finding| self.identity(&key, finding),
+            &|finding| self.evidence_identity(&key, finding),
+        )
     }
 
     fn update(
@@ -400,5 +434,35 @@ mod tests {
             .propose_if_revision(&finding("test"), Review::Redact, 1)
             .unwrap();
         assert_eq!(store.load().unwrap().proposals.len(), 1);
+    }
+
+    #[test]
+    fn evidence_fingerprint_binds_reports_without_disclosing_their_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let store = InvestigationStore::at(&root, temp.path()).unwrap();
+        let mut entry = finding("synthetic-secret");
+        entry.evidence.push(sherlock_domain::ScannerReport {
+            scanner: "test",
+            rule: "test-rule".into(),
+            raw: serde_json::json!({"secret": "synthetic-secret", "detector": "first"}),
+        });
+        let fingerprint = store.evidence_fingerprint(&entry).unwrap();
+        assert_eq!(fingerprint.len(), 64);
+        assert!(!fingerprint.contains("synthetic-secret"));
+        assert_eq!(
+            fingerprint,
+            InvestigationStore::at(&root, temp.path())
+                .unwrap()
+                .evidence_fingerprint(&entry)
+                .unwrap()
+        );
+        let identity = store.identify(&entry).unwrap();
+        entry.evidence[0].raw["detector"] = serde_json::json!("second");
+        assert_eq!(identity, store.identify(&entry).unwrap());
+        assert_ne!(fingerprint, store.evidence_fingerprint(&entry).unwrap());
+        entry.evidence[0].raw["detector"] = serde_json::json!("first");
+        entry.rule = "different-rule".into();
+        assert_ne!(fingerprint, store.evidence_fingerprint(&entry).unwrap());
     }
 }

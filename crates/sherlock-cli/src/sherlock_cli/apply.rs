@@ -6,7 +6,6 @@ use sherlock_plan::{
     apply::{self, ApplyInput, Progress},
     storage::PlanStore,
 };
-use sherlock_scan::Scanner;
 use std::{
     collections::BTreeMap,
     io::{self, IsTerminal, Write},
@@ -18,6 +17,8 @@ use std::{
 struct Options {
     id: Option<String>,
     repo: Option<PathBuf>,
+    scanner_binary: Option<PathBuf>,
+    git_binary: Option<PathBuf>,
     json: bool,
     yes: bool,
     acknowledge_conflicts: bool,
@@ -37,6 +38,24 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     return Err("Repository specified more than once.".into());
                 }
                 opts.repo = Some(PathBuf::from(args.get(i).ok_or("--repo requires a path.")?));
+            }
+            "--scanner-binary" => {
+                i += 1;
+                if opts.scanner_binary.is_some() {
+                    return Err("Scanner binary specified more than once.".into());
+                }
+                opts.scanner_binary = Some(PathBuf::from(
+                    args.get(i).ok_or("--scanner-binary requires a path.")?,
+                ));
+            }
+            "--git-binary" => {
+                i += 1;
+                if opts.git_binary.is_some() {
+                    return Err("Git binary specified more than once.".into());
+                }
+                opts.git_binary = Some(PathBuf::from(
+                    args.get(i).ok_or("--git-binary requires a path.")?,
+                ));
             }
             value if value.starts_with('-') => return Err("Unknown apply option.".into()),
             value if opts.id.is_none() => opts.id = Some(value.to_owned()),
@@ -89,14 +108,38 @@ fn progress(event: Progress, json: bool) {
 }
 
 /// Confirm on a real terminal unless the caller has explicitly opted out.
-fn confirm(opts: &Options, plan: &sherlock_plan::Plan, id: &str) -> Result<bool, String> {
+fn confirm(
+    opts: &Options,
+    plan: &sherlock_plan::Plan,
+    id: &str,
+    findings: &BTreeMap<String, Finding>,
+) -> Result<bool, String> {
+    let details = planning::finding_details(plan, findings);
     if opts.json {
         eprintln!(
             "{}",
-            serde_json::json!({"schema_version":1,"type":"plan","plan_id":id,"plan":plan})
+            serde_json::json!({"schema_version":1,"type":"plan","plan_id":id,"plan":plan,"finding_details":details,"warning":"Pinned Gitleaks uses built-in rules only; repository custom rules and ignore files are excluded. The direct scanner binary, Git and runtime are trusted."})
         );
     } else {
         eprintln!("{}", planning::display(plan, id, false));
+        for item in &details {
+            eprintln!(
+                "{} · {} · {} · {}:{} · commit {} · accepted {} · proposed {}{}",
+                item["id"].as_str().unwrap_or(""),
+                item["scanner"].as_str().unwrap_or(""),
+                item["rule"].as_str().unwrap_or(""),
+                item["path"].as_str().unwrap_or(""),
+                item["line"].as_str().unwrap_or(""),
+                item["commit"].as_str().unwrap_or(""),
+                item["accepted"].as_str().unwrap_or(""),
+                item["proposed"].as_str().unwrap_or("(none)"),
+                if item["conflict"] == true {
+                    " · conflict"
+                } else {
+                    ""
+                }
+            );
+        }
     }
     if opts.yes {
         if plan.summary.conflicting_findings > 0 && !opts.acknowledge_conflicts {
@@ -129,6 +172,19 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     let plan = PlanStore::standard()
         .and_then(|store| store.load(id))
         .map_err(|_| "Could not load or validate plan.")?;
+    let profile = plan
+        .pinned_scanner
+        .as_ref()
+        .ok_or("This preview cannot be applied; create a pinned Gitleaks plan first.")?;
+    let binary = opts.scanner_binary.as_deref().ok_or("--scanner-binary requires the same trusted direct Gitleaks executable used to create the plan.")?;
+    let git_binary = opts.git_binary.as_deref().ok_or(
+        "--git-binary requires the trusted direct Git executable used to create the plan.",
+    )?;
+    let pinned = sherlock_scan::PinnedGitleaks::from_binaries(binary, git_binary)
+        .map_err(|_| "Could not pin the selected trusted direct Gitleaks binary.")?;
+    if pinned.profile() != profile {
+        return Err("Scanner binary or profile changed; create a new plan.".into());
+    }
     let repo = repository(opts.repo.as_deref())?;
     let store = InvestigationStore::standard(&repo).map_err(|_| "Could not open investigation.")?;
     let state = store.load().map_err(|_| "Could not load investigation.")?;
@@ -136,16 +192,14 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
         .scanner
         .as_deref()
         .ok_or("Scan the repository before applying a plan.")?;
-    let scanner = match scanner_name {
-        "gitleaks" => Scanner::Gitleaks,
-        "trufflehog" => Scanner::TruffleHog,
-        "both" => Scanner::Both,
-        _ => return Err("Invalid saved scanner selection.".into()),
-    };
+    if scanner_name != "gitleaks" {
+        return Err("Pinned plans require Gitleaks only.".into());
+    }
     let reviews = sherlock_reviews::ReviewStore::standard()
         .map_err(|_| "Could not open accepted reviews.")?;
-    let mut findings =
-        sherlock_scan::scan(&repo, scanner).map_err(|_| "Scan failed; plan was not applied.")?;
+    let mut findings = pinned
+        .scan(&repo)
+        .map_err(|_| "Scan failed; plan was not applied.")?;
     reviews
         .restore(&repo, &mut findings)
         .map_err(|_| "Could not restore accepted reviews.")?;
@@ -165,6 +219,15 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
             return Err("Finding identities are ambiguous; plan was not applied.".into());
         }
     }
+    let evidence: BTreeMap<String, String> = identified
+        .iter()
+        .map(|(id, finding)| {
+            store
+                .evidence_fingerprint(finding)
+                .map(|fingerprint| (id.clone(), fingerprint))
+        })
+        .collect::<Result<_, _>>()
+        .map_err(|_| "Could not fingerprint scanner evidence.")?;
     // A changed repository may introduce values appearing in previously safe plan metadata.
     if identified.values().any(|f| {
         !f.secret.is_empty()
@@ -182,19 +245,21 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
         state.revision,
         &state.proposals,
         &identified,
+        &evidence,
     )
     .map_err(|_| "Plan is stale or a finding is unavailable; create a new plan.")?;
-    let acknowledged = confirm(&opts, &plan, id)?;
+    let acknowledged = confirm(&opts, &plan, id, &identified)?;
     // Keep proposals and accepted reviews stable from final rescan through mutation.
     // Locks are acquired in a consistent order: investigation, then reviews.
-    let result = store.with_locked_snapshot(|current, identify| {
+    let result = store.with_locked_snapshot(|current, identify, fingerprint| {
         if current != &state {
             return Err("Investigation changed; create a new plan.".into());
         }
         let transaction = reviews
             .transaction()
             .map_err(|_| "Could not lock accepted reviews.")?;
-        let mut latest = sherlock_scan::scan(&repo, scanner)
+        let mut latest = pinned
+            .scan(&repo)
             .map_err(|_| "Scan failed; plan was not applied.")?;
         transaction
             .restore(&repo, &mut latest)
@@ -213,29 +278,61 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
                 return Err("Finding identities are ambiguous; plan was not applied.".into());
             }
         }
+        let current_evidence: BTreeMap<String, String> = current_findings
+            .iter()
+            .map(|(id, finding)| fingerprint(finding).map(|fingerprint| (id.clone(), fingerprint)))
+            .collect::<Result<_, _>>()
+            .map_err(|_| "Could not fingerprint scanner evidence.")?;
         plan.validate(
             &repo,
             scanner_name,
             current.revision,
             &current.proposals,
             &current_findings,
+            &current_evidence,
         )
         .map_err(|_| "Plan is stale or a finding is unavailable; create a new plan.")?;
-        apply::apply(
+        Ok(apply::apply(
             ApplyInput {
                 repo: &repo,
                 plan: &plan,
                 expected_plan_id: id,
                 scanner: scanner_name,
+                pinned_scanner: &pinned,
                 investigation_revision: current.revision,
                 decisions: &current.proposals,
                 current_findings: &current_findings,
+                current_evidence: &current_evidence,
                 reviews: &transaction,
                 conflicts_acknowledged: acknowledged,
             },
             |event| progress(event, opts.json),
-        )
+        ))
     })?;
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            if opts.json {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"schema_version":1,"type":"error","error":error})
+                );
+            } else {
+                match error {
+                    apply::ApplyFailure::BeforePublication { message } => {
+                        eprintln!("Error: {message}")
+                    }
+                    apply::ApplyFailure::PublicationUnknown { intended_refs } => {
+                        eprintln!("Error: publication outcome is unknown. Inspect these intended refs before retrying:");
+                        for reference in intended_refs {
+                            eprintln!("  {} @ {}", reference.name, reference.tip);
+                        }
+                    }
+                }
+            }
+            return Ok(ExitCode::FAILURE);
+        }
+    };
     if opts.json {
         println!(
             "{}",
