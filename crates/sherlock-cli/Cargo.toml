@@ -1,0 +1,17 @@
+[package]
+name = "sherlock-cli"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+sherlock-domain = { path = "../sherlock-domain" }
+sherlock-git = { path = "../sherlock-git" }
+sherlock-scan = { path = "../sherlock-scan" }
+sherlock-reviews = { path = "../sherlock-reviews" }
+sherlock-investigation = { path = "../sherlock-investigation" }
+sherlock-plan = { path = "../sherlock-plan" }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
