@@ -133,6 +133,16 @@ impl PinnedGitleaks {
         &self.profile
     }
 
+    /// The private Git snapshot, valid only while this scanner is alive.
+    pub fn git_executable(&self) -> &Path {
+        &self.git
+    }
+
+    /// Owner-only directory suitable for a sanitized Git home.
+    pub fn private_directory(&self) -> &Path {
+        self._directory.path()
+    }
+
     /// Scan repository history with the pinned executable and fixed profile.
     pub fn scan(&self, repo: &Path) -> Result<Vec<Finding>, String> {
         let isolated = IsolatedRepo::new(repo, &self.git)?;

@@ -2,12 +2,89 @@
 use std::{
     collections::HashMap,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
-fn git(repo: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
-    let mut command = Command::new("git");
+/// Trusted Git binary and private home for subprocesses operating on a plan.
+/// The caller owns both paths and must keep the executable snapshot alive.
+pub struct GitContext<'a> {
+    executable: &'a Path,
+    home: &'a Path,
+    path: std::ffi::OsString,
+}
+
+impl<'a> GitContext<'a> {
+    pub fn new(executable: &'a Path, private_home: &'a Path) -> Result<Self, String> {
+        if !executable.is_absolute() || !private_home.is_absolute() || !private_home.is_dir() {
+            return Err("Trusted Git and private home require absolute paths".into());
+        }
+        let bin = executable.parent().ok_or("Invalid trusted Git path")?;
+        let mut paths = vec![bin.to_path_buf()];
+        #[cfg(unix)]
+        paths.extend([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
+        #[cfg(windows)]
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            paths.push(PathBuf::from(root).join("System32"));
+        }
+        let path = std::env::join_paths(paths).map_err(|_| "Invalid trusted Git path")?;
+        Ok(Self {
+            executable,
+            home: private_home,
+            path,
+        })
+    }
+
+    /// Create an isolated Git command. Inherited environment variables,
+    /// including PATH and Git configuration overrides, are not passed on.
+    pub fn command(&self) -> Command {
+        let mut command = Command::new(self.executable);
+        command
+            .args([
+                "-c",
+                if cfg!(windows) {
+                    "core.hooksPath=NUL"
+                } else {
+                    "core.hooksPath=/dev/null"
+                },
+            ])
+            .env_clear()
+            .env("PATH", &self.path)
+            .env("HOME", self.home)
+            .env("XDG_CONFIG_HOME", self.home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env(
+                "GIT_GRAFT_FILE",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "advice.graftFileDeprecated")
+            .env("GIT_CONFIG_VALUE_0", "false")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        #[cfg(windows)]
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", root);
+        }
+        command
+    }
+}
+
+fn git(
+    context: Option<&GitContext<'_>>,
+    repo: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let mut command = match context {
+        Some(context) => context.command(),
+        None => Command::new("git"),
+    };
     command
         .current_dir(repo)
         // Keep history traversal stable even if replacement refs or grafts
@@ -37,6 +114,9 @@ fn git(repo: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, Stri
     }
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if !out.status.success() {
+        if context.is_some() {
+            return Err("Trusted Git operation failed".into());
+        }
         return Err(format!(
             "git {} failed: {}",
             args.first().unwrap_or(&""),
@@ -50,8 +130,14 @@ fn text(bytes: Vec<u8>) -> Result<String, String> {
         .map(|s| s.trim().to_owned())
         .map_err(|e| e.to_string())
 }
-fn oid(repo: &Path, kind: &str, data: &[u8]) -> Result<String, String> {
+fn oid(
+    context: Option<&GitContext<'_>>,
+    repo: &Path,
+    kind: &str,
+    data: &[u8],
+) -> Result<String, String> {
     text(git(
+        context,
         repo,
         &["hash-object", "-t", kind, "-w", "--stdin"],
         Some(data),
@@ -78,6 +164,7 @@ fn replace(data: &[u8], needles: &[&[u8]], replacement: &[u8]) -> Vec<u8> {
 
 struct Rewriter<'a> {
     repo: &'a Path,
+    context: Option<&'a GitContext<'a>>,
     needles: &'a [&'a [u8]],
     replacement: &'a [u8],
     trees: HashMap<String, String>,
@@ -89,7 +176,7 @@ impl Rewriter<'_> {
         if let Some(found) = self.trees.get(id) {
             return Ok(found.clone());
         }
-        let entries = git(self.repo, &["ls-tree", "-z", id], None)?;
+        let entries = git(self.context, self.repo, &["ls-tree", "-z", id], None)?;
         let mut updated = Vec::new();
         for entry in entries.split(|b| *b == 0).filter(|e| !e.is_empty()) {
             let tab = entry
@@ -107,7 +194,7 @@ impl Rewriter<'_> {
                     if let Some(value) = self.blobs.get(old) {
                         value.clone()
                     } else {
-                        let data = git(self.repo, &["cat-file", "blob", old], None)?;
+                        let data = git(self.context, self.repo, &["cat-file", "blob", old], None)?;
                         // Do not rewrite binary files, matching the documented safety boundary.
                         let result = if data.contains(&0) {
                             old.to_owned()
@@ -116,7 +203,7 @@ impl Rewriter<'_> {
                             if changed == data {
                                 old.to_owned()
                             } else {
-                                oid(self.repo, "blob", &changed)?
+                                oid(self.context, self.repo, "blob", &changed)?
                             }
                         };
                         self.blobs.insert(old.to_owned(), result.clone());
@@ -131,6 +218,7 @@ impl Rewriter<'_> {
             updated.push(0);
         }
         let new = text(git(
+            self.context,
             self.repo,
             &["mktree", "-z", "--missing"],
             Some(&updated),
@@ -139,7 +227,7 @@ impl Rewriter<'_> {
         Ok(new)
     }
     fn commit(&mut self, id: &str) -> Result<String, String> {
-        let raw = git(self.repo, &["cat-file", "commit", id], None)?;
+        let raw = git(self.context, self.repo, &["cat-file", "commit", id], None)?;
         let split = raw
             .windows(2)
             .position(|w| w == b"\n\n")
@@ -184,7 +272,7 @@ impl Rewriter<'_> {
         let new = if !changed {
             id.to_owned()
         } else {
-            oid(self.repo, "commit", &out)?
+            oid(self.context, self.repo, "commit", &out)?
         };
         self.commits.insert(id.to_owned(), new.clone());
         Ok(new)
@@ -223,6 +311,27 @@ pub fn redact_many_with_mapping(
     needles: &[&[u8]],
     replacement: &[u8],
 ) -> Result<RewriteResult, String> {
+    redact_many_inner(repo, tips, needles, replacement, None)
+}
+
+/// Rewrite using an explicitly pinned Git executable and isolated environment.
+pub fn redact_many_with_mapping_using(
+    repo: &Path,
+    tips: &[String],
+    needles: &[&[u8]],
+    replacement: &[u8],
+    context: &GitContext<'_>,
+) -> Result<RewriteResult, String> {
+    redact_many_inner(repo, tips, needles, replacement, Some(context))
+}
+
+fn redact_many_inner<'a>(
+    repo: &'a Path,
+    tips: &[String],
+    needles: &'a [&'a [u8]],
+    replacement: &'a [u8],
+    context: Option<&'a GitContext<'a>>,
+) -> Result<RewriteResult, String> {
     if needles.is_empty() || needles.iter().any(|needle| needle.is_empty()) {
         return Err("Cannot redact an empty value".into());
     }
@@ -239,9 +348,10 @@ pub fn redact_many_with_mapping(
     }
     let mut args = vec!["rev-list", "--reverse", "--topo-order"];
     args.extend(tips.iter().map(String::as_str));
-    let order = text(git(repo, &args, None)?)?;
+    let order = text(git(context, repo, &args, None)?)?;
     let mut rw = Rewriter {
         repo,
+        context,
         needles,
         replacement,
         trees: HashMap::new(),

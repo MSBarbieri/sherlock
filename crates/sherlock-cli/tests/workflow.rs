@@ -39,8 +39,18 @@ fn pinned_real_scanner_workflow(exercise_apply: bool) {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     let home = temp.path().join("home");
+    let poison_bin = temp.path().join("poison-bin");
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&poison_bin).unwrap();
+    let poison_git = poison_bin.join("git");
+    fs::write(&poison_git, "#!/bin/sh\nexit 42\n").unwrap();
+    fs::set_permissions(&poison_git, fs::Permissions::from_mode(0o700)).unwrap();
+    let poisoned_path = format!(
+        "{}:{}",
+        poison_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
     git(&repo, &["init", "-q"]);
     let secret = "ghp_tN3h8Jq1Mx9P0c7bR6wV5e4Y2uI1oA9sD8fG";
     fs::write(
@@ -68,6 +78,7 @@ fn pinned_real_scanner_workflow(exercise_apply: bool) {
             .current_dir(&repo)
             .env("HOME", &home)
             .env("XDG_DATA_HOME", home.join("data"))
+            .env("PATH", &poisoned_path)
             .env("GITLEAKS_CONFIG_TOML", "invalid = [toml")
             .args(args)
             .output()
@@ -118,18 +129,7 @@ fn pinned_real_scanner_workflow(exercise_apply: bool) {
     ]);
     let id = plan["plan_id"].as_str().unwrap();
     if !exercise_apply {
-        let gated = invoke(&[
-            "apply",
-            id,
-            "--scanner-binary",
-            &scanner,
-            "--git-binary",
-            &git_binary,
-            "--yes",
-            "--json",
-        ]);
-        assert!(!gated.status.success());
-        assert!(String::from_utf8_lossy(&gated.stderr).contains("not yet available"));
+        assert!(plan["plan"]["pinned_scanner"].is_object());
         return;
     }
     let denied = invoke(&[
@@ -264,7 +264,7 @@ fn workflow(exercise_apply: bool) {
     if !exercise_apply {
         let disabled = invoke(&["apply", plan_id, "--yes", "--json"]);
         assert!(!disabled.status.success());
-        assert!(String::from_utf8_lossy(&disabled.stderr).contains("not yet available"));
+        assert!(String::from_utf8_lossy(&disabled.stderr).contains("preview cannot be applied"));
         assert!(git(
             &repo,
             &[

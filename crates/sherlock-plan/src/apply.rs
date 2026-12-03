@@ -1,6 +1,6 @@
-//! Experimental apply orchestration; it is not exposed by the CLI.
-//! Repository-local Git configuration is not yet isolated from scanning.
-//! Callers must obtain explicit approval before invoking it.
+//! Apply orchestration for explicitly approved, pinned scanner plans.
+//! The selected binaries, source repository, Git helpers and runtime remain
+//! trust boundaries. Callers must obtain explicit approval before invoking it.
 use crate::Plan;
 use serde::Serialize;
 use sherlock_domain::{Finding, Review};
@@ -96,8 +96,16 @@ pub struct ApplyInput<'a> {
     pub conflicts_acknowledged: bool,
 }
 
-fn git_output(repo: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
+fn git_output(
+    repo: &Path,
+    args: &[&str],
+    git: Option<&sherlock_git::GitContext<'_>>,
+) -> Result<String, String> {
+    let mut command = match git {
+        Some(git) => git.command(),
+        None => Command::new("git"),
+    };
+    let output = command
         .current_dir(repo)
         .args(args)
         .output()
@@ -108,7 +116,7 @@ fn git_output(repo: &Path, args: &[&str]) -> Result<String, String> {
     String::from_utf8(output.stdout).map_err(|_| "Invalid Git output".into())
 }
 
-fn preflight(repo: &Path) -> Result<(), String> {
+fn preflight(repo: &Path, git: Option<&sherlock_git::GitContext<'_>>) -> Result<(), String> {
     // Git's rewrite engine currently honors these mechanisms. Refuse them
     // before mutation, not only when exact-value verification runs afterwards.
     if std::env::var_os("GIT_REPLACE_REF_BASE").is_some()
@@ -119,18 +127,24 @@ fn preflight(repo: &Path) -> Result<(), String> {
     if !git_output(
         repo,
         &["for-each-ref", "--format=%(refname)", "refs/replace/"],
+        git,
     )?
     .trim()
     .is_empty()
     {
         return Err("Git replacement refs are unsupported".into());
     }
-    let graft = git_output(repo, &["rev-parse", "--git-path", "info/grafts"])?;
-    let path = PathBuf::from(graft.trim());
-    let path = if path.is_absolute() {
-        path
-    } else {
-        repo.join(path)
+    let path = match git {
+        Some(git) => sherlock_git::repository_graft_path_using(repo, git)?,
+        None => {
+            let graft = git_output(repo, &["rev-parse", "--git-path", "info/grafts"], None)?;
+            let path = PathBuf::from(graft.trim());
+            if path.is_absolute() {
+                path
+            } else {
+                repo.join(path)
+            }
+        }
     };
     match std::fs::metadata(path) {
         Ok(_) => Err("Git grafts are unsupported".into()),
@@ -158,7 +172,11 @@ pub fn apply(
             "Plan requires the same trusted direct Gitleaks binary and pinned profile".into(),
         );
     }
-    preflight(input.repo)?;
+    let git = sherlock_git::GitContext::new(
+        input.pinned_scanner.git_executable(),
+        input.pinned_scanner.private_directory(),
+    )?;
+    preflight(input.repo, Some(&git))?;
     let mut restored: Vec<Finding> = input.current_findings.values().cloned().collect();
     input
         .reviews
@@ -170,13 +188,14 @@ pub fn apply(
         .cloned()
         .zip(restored)
         .collect();
-    let findings = input.plan.validate(
+    let findings = input.plan.validate_using_git(
         input.repo,
         input.scanner,
         input.investigation_revision,
         input.decisions,
         &current,
         input.current_evidence,
+        &git,
     )?;
     let values: Vec<&str> = findings
         .iter()
@@ -226,23 +245,24 @@ pub fn apply(
         .filter(|finding| !finding.secret.is_empty())
         .map(|finding| finding.secret.clone())
         .collect();
-    let prepared = sherlock_git::apply_review_locally_reported(input.repo, &selected, &refs)
-        .map_err(|error| match error {
-            sherlock_git::ApplyError::BeforePublication(_) => ApplyFailure::BeforePublication {
-                message: "Rewrite failed before publishing output branches".to_owned(),
-            },
-            sherlock_git::ApplyError::PublicationUnknown { intended_refs } => {
-                ApplyFailure::PublicationUnknown {
-                    intended_refs: intended_refs
-                        .into_iter()
-                        .map(|entry| RecoveryRef {
-                            name: mask_values(&entry.name, &known_before_rewrite),
-                            tip: mask_values(&entry.tip, &known_before_rewrite),
-                        })
-                        .collect(),
+    let prepared =
+        sherlock_git::apply_review_locally_reported_using(input.repo, &selected, &refs, &git)
+            .map_err(|error| match error {
+                sherlock_git::ApplyError::BeforePublication(_) => ApplyFailure::BeforePublication {
+                    message: "Rewrite failed before publishing output branches".to_owned(),
+                },
+                sherlock_git::ApplyError::PublicationUnknown { intended_refs } => {
+                    ApplyFailure::PublicationUnknown {
+                        intended_refs: intended_refs
+                            .into_iter()
+                            .map(|entry| RecoveryRef {
+                                name: mask_values(&entry.name, &known_before_rewrite),
+                                tip: mask_values(&entry.tip, &known_before_rewrite),
+                            })
+                            .collect(),
+                    }
                 }
-            }
-        })?;
+            })?;
     let operation_record_saved = matches!(
         prepared.operation_record,
         sherlock_git::OperationRecord::Saved(_)
@@ -276,8 +296,12 @@ pub fn apply(
         progress(Progress::VerifyingExact {
             branch_index: index,
         });
-        let exact =
-            sherlock_git::verify_exact_values(input.repo, std::slice::from_ref(output_ref), &bytes);
+        let exact = sherlock_git::verify_exact_values_using(
+            input.repo,
+            std::slice::from_ref(output_ref),
+            &bytes,
+            &git,
+        );
         let (exact_value_check, matching_blobs) = match exact {
             Ok(results) if results.len() == 1 && results[0].tip == output_ref.tip => {
                 let count = results[0].matching_blobs.len();
@@ -405,9 +429,9 @@ mod tests {
     fn rejects_grafts_and_replacement_refs_before_rewrite() {
         let dir = tempfile::tempdir().unwrap();
         git(dir.path(), &["init", "-q"]);
-        assert!(preflight(dir.path()).is_ok());
+        assert!(preflight(dir.path(), None).is_ok());
         std::fs::write(dir.path().join(".git/info/grafts"), "").unwrap();
-        assert!(preflight(dir.path()).is_err());
+        assert!(preflight(dir.path(), None).is_err());
         std::fs::remove_file(dir.path().join(".git/info/grafts")).unwrap();
         git(
             dir.path(),
@@ -422,7 +446,7 @@ mod tests {
                 "initial",
             ],
         );
-        let tip = git_output(dir.path(), &["rev-parse", "HEAD"])
+        let tip = git_output(dir.path(), &["rev-parse", "HEAD"], None)
             .unwrap()
             .trim()
             .to_string();
@@ -430,7 +454,7 @@ mod tests {
             dir.path(),
             &["update-ref", &format!("refs/replace/{tip}"), &tip],
         );
-        assert!(preflight(dir.path()).is_err());
+        assert!(preflight(dir.path(), None).is_err());
     }
 
     #[test]
@@ -453,7 +477,7 @@ mod tests {
                 "initial",
             ],
         );
-        let name = git_output(repo, &["symbolic-ref", "HEAD"])
+        let name = git_output(repo, &["symbolic-ref", "HEAD"], None)
             .unwrap()
             .trim()
             .to_string();
@@ -482,7 +506,12 @@ mod tests {
         )
         .unwrap();
         let exe = std::env::current_exe().unwrap();
-        let scanner = sherlock_scan::PinnedGitleaks::from_binaries(&exe, &exe).unwrap();
+        let git_binary = if Path::new("/opt/homebrew/bin/git").exists() {
+            Path::new("/opt/homebrew/bin/git")
+        } else {
+            Path::new("/usr/bin/git")
+        };
+        let scanner = sherlock_scan::PinnedGitleaks::from_binaries(&exe, git_binary).unwrap();
         plan.bind_scanner(scanner.profile().clone()).unwrap();
         plan.bind_findings(&findings, &evidence).unwrap();
         let plan_id = plan.identifier().unwrap();

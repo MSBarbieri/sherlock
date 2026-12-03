@@ -56,6 +56,22 @@ fn create(args: &[String]) -> Result<String, String> {
     if scanner_binary.is_some() != git_binary.is_some() {
         return Err("Pinned plans require both --scanner-binary and --git-binary.".into());
     }
+    let pinned = match scanner_binary {
+        Some(path) => Some(
+            sherlock_scan::PinnedGitleaks::from_binaries(&path, git_binary.as_deref().unwrap())
+                .map_err(|_| {
+                    "Could not pin the selected trusted direct scanner and Git binaries."
+                })?,
+        ),
+        None => None,
+    };
+    let git = pinned
+        .as_ref()
+        .map(|scanner| {
+            sherlock_git::GitContext::new(scanner.git_executable(), scanner.private_directory())
+        })
+        .transpose()
+        .map_err(|_| "Could not initialize trusted Git.")?;
     if selected.is_empty() {
         return Err("Select at least one full branch ref with --ref.".into());
     }
@@ -65,7 +81,9 @@ fn create(args: &[String]) -> Result<String, String> {
     }
     for name in &selected {
         if !(name.starts_with("refs/heads/") || name.starts_with("refs/remotes/"))
-            || !Command::new("git")
+            || !git
+                .as_ref()
+                .map_or_else(|| Command::new("git"), |git| git.command())
                 .args(["check-ref-format", name])
                 .output()
                 .map(|s| s.status.success())
@@ -75,7 +93,14 @@ fn create(args: &[String]) -> Result<String, String> {
         }
     }
     selected.sort();
-    let repo = repository(repo.as_deref())?;
+    let repo = match &git {
+        Some(git) => sherlock_git::discover_repository_using(
+            repo.as_deref().unwrap_or(std::path::Path::new(".")),
+            git,
+        )
+        .map_err(|_| "Could not find the selected Git repository.")?,
+        None => repository(repo.as_deref())?,
+    };
     let store = InvestigationStore::standard(&repo).map_err(|_| "Could not open investigation.")?;
     let initial = store.load().map_err(|_| "Could not load investigation.")?;
     let scanner_name = initial
@@ -89,17 +114,12 @@ fn create(args: &[String]) -> Result<String, String> {
         _ => return Err("Invalid saved scanner selection.".into()),
     };
     // Do not forward scanner output or stderr; they may contain secrets.
-    let pinned = match scanner_binary {
-        Some(path) if scanner == Scanner::Gitleaks => Some(
-            sherlock_scan::PinnedGitleaks::from_binaries(&path, git_binary.as_deref().unwrap())
-                .map_err(|_| "Could not pin the selected trusted direct Gitleaks binary.")?,
-        ),
-        Some(_) => return Err(
+    if pinned.is_some() && scanner != Scanner::Gitleaks {
+        return Err(
             "Pinned plans currently support Gitleaks only; select it with scan --scanner gitleaks."
                 .into(),
-        ),
-        None => None,
-    };
+        );
+    }
     let mut findings = match &pinned {
         Some(scanner) => scanner.scan(&repo),
         None => sherlock_scan::scan(&repo, scanner),
@@ -145,8 +165,11 @@ fn create(args: &[String]) -> Result<String, String> {
             "Branch metadata contains a detected value and cannot be stored safely.".into(),
         );
     }
-    let snapshots = sherlock_git::snapshot_refs(&repo, &selected)
-        .map_err(|_| "A selected branch is unavailable; plan was not created.")?;
+    let snapshots = match &git {
+        Some(git) => sherlock_git::snapshot_refs_using(&repo, &selected, git),
+        None => sherlock_git::snapshot_refs(&repo, &selected),
+    }
+    .map_err(|_| "A selected branch is unavailable; plan was not created.")?;
     let next_revision = if initial.refs == selected {
         initial.revision
     } else {
@@ -225,13 +248,14 @@ fn create(args: &[String]) -> Result<String, String> {
         .collect::<Result<_, _>>()
         .map_err(|_| "Could not fingerprint scanner evidence.")?;
     draft.bind_findings(&identified, &evidence)?;
-    draft.validate(
+    draft.validate_with_context(
         &repo,
         scanner_name,
         next_revision,
         &initial.proposals,
         &identified,
         &evidence,
+        git.as_ref(),
     )?;
     let current = if initial.refs == selected {
         store
@@ -249,13 +273,14 @@ fn create(args: &[String]) -> Result<String, String> {
     {
         return Err("Investigation changed; create a new plan.".into());
     }
-    draft.validate(
+    draft.validate_with_context(
         &repo,
         scanner_name,
         current.revision,
         &current.proposals,
         &identified,
         &evidence,
+        git.as_ref(),
     )?;
     let id = PlanStore::standard()
         .and_then(|s| s.save(&draft))
@@ -284,9 +309,9 @@ fn show(args: &[String]) -> Result<String, String> {
 
 pub(super) fn display(plan: &Plan, id: &str, json: bool) -> String {
     let capability = if plan.pinned_scanner.is_some() {
-        "Pinned Gitleaks uses built-in rules only: repository custom rules and ignore files are excluded. Trusted direct scanner and Git binaries are snapshotted; source clone configuration, Git helpers and runtime remain trust boundaries. Private mirrors contain sensitive history and can remain after abrupt termination. CLI apply remains unavailable."
+        "Pinned Gitleaks uses built-in rules only: repository custom rules and ignore files are excluded. Trusted direct scanner and Git binaries are snapshotted; source clone configuration, Git helpers and runtime remain trust boundaries. Private mirrors contain sensitive history and can remain after abrupt termination."
     } else {
-        "This plan is a preview only. An isolated preview requires --scanner-binary and --git-binary pointing to trusted direct binaries. CLI apply remains unavailable."
+        "This plan is a preview only. An executable plan requires --scanner-binary and --git-binary pointing to trusted direct binaries."
     };
     if json {
         return serde_json::to_string_pretty(&serde_json::json!({

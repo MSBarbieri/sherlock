@@ -9,7 +9,6 @@ use std::{
 };
 
 #[path = "sherlock_cli/apply.rs"]
-#[allow(dead_code)] // Apply remains gated until Git execution is isolated.
 mod apply_cli;
 #[path = "sherlock_cli/plan_store.rs"]
 mod plan_store;
@@ -35,7 +34,7 @@ Scan committed repository history with installed scanners. Detected values are m
 by default. --explicit reveals values in this command's output, including JSON.
 Paths and other metadata can also be sensitive. Findings are not persisted by scan.
 Pinned Gitleaks uses built-in rules only and excludes repository custom rules and
-ignore files. CLI apply remains unavailable while Git configuration is isolated.
+ignore files. Apply requires an explicitly approved pinned plan.
 ";
 
 #[derive(Default)]
@@ -224,17 +223,20 @@ fn main() -> ExitCode {
     }
     let json = args.iter().any(|a| a == "--json");
     if args[0] == "apply" {
-        let message =
-            "Apply is not yet available: scanner Git configuration cannot yet be isolated.";
-        if json {
-            eprintln!(
-                "{}",
-                serde_json::json!({"schema_version":1,"type":"error","error":{"message":message}})
-            );
-        } else {
-            eprintln!("Error: {message}");
-        }
-        return ExitCode::FAILURE;
+        return match apply_cli::run(&args[1..]) {
+            Ok(code) => code,
+            Err(message) => {
+                if json {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"schema_version":1,"type":"error","error":{"message":message}})
+                    );
+                } else {
+                    eprintln!("Error: {message}");
+                }
+                ExitCode::FAILURE
+            }
+        };
     }
     let result = (|| -> Result<String, String> {
         if args[0] == "plan" {
@@ -304,7 +306,31 @@ fn main() -> ExitCode {
                 Some("unreviewed") => sherlock_domain::Review::Unreviewed,
                 _ => return Err("Choose a valid --decision.".into()),
             };
-            let repo = repository(opts.repo.as_deref())?;
+            let pinned = match opts.scanner_binary.as_deref() {
+                Some(path) => Some(
+                    sherlock_scan::PinnedGitleaks::from_binaries(
+                        path,
+                        opts.git_binary.as_deref().unwrap(),
+                    )
+                    .map_err(|_| "Could not pin trusted scanner and Git binaries.")?,
+                ),
+                None => None,
+            };
+            let repo = match &pinned {
+                Some(scanner) => {
+                    let git = sherlock_git::GitContext::new(
+                        scanner.git_executable(),
+                        scanner.private_directory(),
+                    )
+                    .map_err(|_| "Could not initialize trusted Git.")?;
+                    sherlock_git::discover_repository_using(
+                        opts.repo.as_deref().unwrap_or(Path::new(".")),
+                        &git,
+                    )
+                    .map_err(|_| "Could not find the selected Git repository.")?
+                }
+                None => repository(opts.repo.as_deref())?,
+            };
             let store =
                 InvestigationStore::standard(&repo).map_err(|_| "Could not open investigation.")?;
             let state = store.load().map_err(|_| "Could not load investigation.")?;
@@ -314,14 +340,8 @@ fn main() -> ExitCode {
                 Some("both") => Scanner::Both,
                 _ => return Err("Scan the repository before proposing a decision.".into()),
             };
-            let findings = match opts.scanner_binary.as_deref() {
-                Some(path) if scanner == Scanner::Gitleaks => {
-                    sherlock_scan::PinnedGitleaks::from_binaries(
-                        path,
-                        opts.git_binary.as_deref().unwrap(),
-                    )
-                    .and_then(|scanner| scanner.scan(&repo))
-                }
+            let findings = match &pinned {
+                Some(pinned) if scanner == Scanner::Gitleaks => pinned.scan(&repo),
                 Some(_) => {
                     return Err(
                         "Pinned proposals require saved Gitleaks-only scanner selection.".into(),
@@ -372,7 +392,31 @@ fn main() -> ExitCode {
         if opts.scanner_binary.is_some() != opts.git_binary.is_some() {
             return Err("Pinned scans require both --scanner-binary and --git-binary.".into());
         }
-        let repo = repository(opts.repo.as_deref())?;
+        let pinned = match opts.scanner_binary.as_deref() {
+            Some(path) => Some(
+                sherlock_scan::PinnedGitleaks::from_binaries(
+                    path,
+                    opts.git_binary.as_deref().unwrap(),
+                )
+                .map_err(|_| "Could not pin trusted scanner and Git binaries.")?,
+            ),
+            None => None,
+        };
+        let repo = match &pinned {
+            Some(scanner) => {
+                let git = sherlock_git::GitContext::new(
+                    scanner.git_executable(),
+                    scanner.private_directory(),
+                )
+                .map_err(|_| "Could not initialize trusted Git.")?;
+                sherlock_git::discover_repository_using(
+                    opts.repo.as_deref().unwrap_or(Path::new(".")),
+                    &git,
+                )
+                .map_err(|_| "Could not find the selected Git repository.")?
+            }
+            None => repository(opts.repo.as_deref())?,
+        };
         let scanner = if opts.scanner_binary.is_some() {
             if opts.scanner.is_some() && opts.scanner != Some(Scanner::Gitleaks) {
                 return Err("Pinned scans support Gitleaks only.".into());
@@ -390,12 +434,8 @@ fn main() -> ExitCode {
             Scanner::Both => "both",
         };
         // Scanner stderr and parser errors may contain secrets: do not echo them.
-        let mut findings = match opts.scanner_binary.as_deref() {
-            Some(path) => sherlock_scan::PinnedGitleaks::from_binaries(
-                path,
-                opts.git_binary.as_deref().unwrap(),
-            )
-            .and_then(|scanner| scanner.scan(&repo)),
+        let mut findings = match &pinned {
+            Some(scanner) => scanner.scan(&repo),
             None => sherlock_scan::scan(&repo, scanner),
         }
         .map_err(|_| {

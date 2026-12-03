@@ -1,5 +1,5 @@
 //! CLI consent and reporting for a saved redaction plan.
-use super::{planning, repository};
+use super::planning;
 use sherlock_domain::Finding;
 use sherlock_investigation::InvestigationStore;
 use sherlock_plan::{
@@ -185,7 +185,13 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     if pinned.profile() != profile {
         return Err("Scanner binary or profile changed; create a new plan.".into());
     }
-    let repo = repository(opts.repo.as_deref())?;
+    let git = sherlock_git::GitContext::new(pinned.git_executable(), pinned.private_directory())
+        .map_err(|_| "Could not initialize trusted Git.")?;
+    let repo = sherlock_git::discover_repository_using(
+        opts.repo.as_deref().unwrap_or(std::path::Path::new(".")),
+        &git,
+    )
+    .map_err(|_| "Could not find the selected Git repository.")?;
     let store = InvestigationStore::standard(&repo).map_err(|_| "Could not open investigation.")?;
     let state = store.load().map_err(|_| "Could not load investigation.")?;
     let scanner_name = state
@@ -239,13 +245,14 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     }) {
         return Err("Plan metadata contains a detected value; plan was not applied.".into());
     }
-    plan.validate(
+    plan.validate_using_git(
         &repo,
         scanner_name,
         state.revision,
         &state.proposals,
         &identified,
         &evidence,
+        &git,
     )
     .map_err(|_| "Plan is stale or a finding is unavailable; create a new plan.")?;
     let acknowledged = confirm(&opts, &plan, id, &identified)?;
@@ -283,13 +290,14 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
             .map(|(id, finding)| fingerprint(finding).map(|fingerprint| (id.clone(), fingerprint)))
             .collect::<Result<_, _>>()
             .map_err(|_| "Could not fingerprint scanner evidence.")?;
-        plan.validate(
+        plan.validate_using_git(
             &repo,
             scanner_name,
             current.revision,
             &current.proposals,
             &current_findings,
             &current_evidence,
+            &git,
         )
         .map_err(|_| "Plan is stale or a finding is unavailable; create a new plan.")?;
         Ok(apply::apply(

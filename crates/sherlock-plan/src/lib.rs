@@ -188,6 +188,49 @@ impl Plan {
         current_findings: &'a BTreeMap<String, Finding>,
         evidence: &BTreeMap<String, String>,
     ) -> Result<Vec<&'a Finding>, String> {
+        self.validate_with_context(
+            repo,
+            scanner,
+            investigation_revision,
+            decisions,
+            current_findings,
+            evidence,
+            None,
+        )
+    }
+
+    /// Validate against refs resolved by the trusted Git execution context.
+    pub fn validate_using_git<'a>(
+        &self,
+        repo: &Path,
+        scanner: &str,
+        investigation_revision: u64,
+        decisions: &BTreeMap<String, Review>,
+        current_findings: &'a BTreeMap<String, Finding>,
+        evidence: &BTreeMap<String, String>,
+        git: &sherlock_git::GitContext<'_>,
+    ) -> Result<Vec<&'a Finding>, String> {
+        self.validate_with_context(
+            repo,
+            scanner,
+            investigation_revision,
+            decisions,
+            current_findings,
+            evidence,
+            Some(git),
+        )
+    }
+
+    pub fn validate_with_context<'a>(
+        &self,
+        repo: &Path,
+        scanner: &str,
+        investigation_revision: u64,
+        decisions: &BTreeMap<String, Review>,
+        current_findings: &'a BTreeMap<String, Finding>,
+        evidence: &BTreeMap<String, String>,
+        git: Option<&sherlock_git::GitContext<'_>>,
+    ) -> Result<Vec<&'a Finding>, String> {
         if self.version != VERSION
             || !matches!(self.scanner.as_str(), "gitleaks" | "trufflehog" | "both")
             || self.repository != repository_identity(repo)?
@@ -225,8 +268,11 @@ impl Plan {
             return Err("Findings or accepted reviews changed; create a new plan".into());
         }
         let names: Vec<String> = self.refs.iter().map(|r| r.name.clone()).collect();
-        let current = sherlock_git::snapshot_refs(repo, &names)
-            .map_err(|_| "A planned branch is unavailable; create a new plan".to_owned())?;
+        let current = match git {
+            Some(git) => sherlock_git::snapshot_refs_using(repo, &names, git),
+            None => sherlock_git::snapshot_refs(repo, &names),
+        }
+        .map_err(|_| "A planned branch is unavailable; create a new plan".to_owned())?;
         if current
             .iter()
             .zip(&self.refs)
