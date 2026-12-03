@@ -227,6 +227,7 @@ impl InvestigationStore {
             &Investigation,
             &dyn Fn(&Finding) -> Result<String, String>,
             &dyn Fn(&Finding) -> Result<String, String>,
+            &dyn Fn() -> Result<(), String>,
         ) -> Result<T, String>,
     ) -> Result<T, String> {
         let _lock = self.lock()?;
@@ -236,7 +237,32 @@ impl InvestigationStore {
             &state,
             &|finding| self.identity(&key, finding),
             &|finding| self.evidence_identity(&key, finding),
+            &|| {
+                let mut next = state.clone();
+                next.revision = next
+                    .revision
+                    .checked_add(1)
+                    .ok_or("Investigation revision overflow")?;
+                self.persist_state(&next)
+            },
         )
+    }
+
+    fn persist_state(&self, state: &Investigation) -> Result<(), String> {
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.directory)
+            .map_err(|e| format!("Could not create investigation file: {e}"))?;
+        serde_json::to_writer(&mut tmp, state)
+            .map_err(|e| format!("Could not write investigation: {e}"))?;
+        tmp.as_file()
+            .sync_all()
+            .map_err(|e| format!("Could not sync investigation: {e}"))?;
+        tmp.persist(self.directory.join("state.json"))
+            .map_err(|e| format!("Could not save investigation: {}", e.error))?;
+        #[cfg(unix)]
+        File::open(&self.directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|e| format!("Could not sync investigation directory: {e}"))?;
+        Ok(())
     }
 
     fn update(
@@ -251,15 +277,7 @@ impl InvestigationStore {
             .revision
             .checked_add(1)
             .ok_or("Investigation revision overflow")?;
-        let mut tmp = tempfile::NamedTempFile::new_in(&self.directory)
-            .map_err(|e| format!("Could not create investigation file: {e}"))?;
-        serde_json::to_writer(&mut tmp, &state)
-            .map_err(|e| format!("Could not write investigation: {e}"))?;
-        tmp.as_file()
-            .sync_all()
-            .map_err(|e| format!("Could not sync investigation: {e}"))?;
-        tmp.persist(self.directory.join("state.json"))
-            .map_err(|e| format!("Could not save investigation: {}", e.error))?;
+        self.persist_state(&state)?;
         Ok(state)
     }
 
@@ -434,6 +452,24 @@ mod tests {
             .propose_if_revision(&finding("test"), Review::Redact, 1)
             .unwrap();
         assert_eq!(store.load().unwrap().proposals.len(), 1);
+    }
+
+    #[test]
+    fn interrupted_operation_still_invalidates_its_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = InvestigationStore::at(temp.path().join("data"), temp.path()).unwrap();
+        let before = store.set_scanner("gitleaks".into()).unwrap();
+        let result: Result<(), String> = store.with_locked_snapshot(|state, _, _, invalidate| {
+            assert_eq!(state.revision, before.revision);
+            invalidate()?;
+            Err("simulated interruption after publication".into())
+        });
+        assert!(result.is_err());
+        let reopened = InvestigationStore::at(temp.path().join("data"), temp.path()).unwrap();
+        assert_eq!(reopened.load().unwrap().revision, before.revision + 1);
+        assert!(reopened
+            .propose_if_revision(&finding("test"), Review::Redact, before.revision)
+            .is_err());
     }
 
     #[test]

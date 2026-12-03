@@ -118,8 +118,14 @@ impl Plan {
         &mut self,
         profile: sherlock_scan::PinnedGitleaksProfile,
     ) -> Result<(), String> {
-        if self.scanner != "gitleaks" {
-            return Err("Pinned execution currently requires Gitleaks only".into());
+        let selection = match profile.profile.as_str() {
+            "gitleaks-builtin-default-isolated-git-v2" => "gitleaks",
+            "trufflehog-default-isolated-git-v1" => "trufflehog",
+            "gitleaks-trufflehog-default-isolated-git-v1" => "both",
+            _ => return Err("Unsupported pinned scanner profile".into()),
+        };
+        if self.scanner != selection {
+            return Err("Pinned scanner selection does not match plan".into());
         }
         self.pinned_scanner = Some(profile);
         Ok(())

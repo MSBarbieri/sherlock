@@ -24,13 +24,14 @@ fn create(args: &[String]) -> Result<String, String> {
     let mut selected = Vec::new();
     let mut repo = None;
     let mut scanner_binary = None;
+    let mut trufflehog_binary = None;
     let mut git_binary = None;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json = true,
-            "--repo" | "--ref" | "--scanner-binary" | "--git-binary" => {
+            "--repo" | "--ref" | "--scanner-binary" | "--trufflehog-binary" | "--git-binary" => {
                 let value = args
                     .get(i + 1)
                     .ok_or("A plan option is missing its value.")?;
@@ -39,6 +40,10 @@ fn create(args: &[String]) -> Result<String, String> {
                 } else if args[i] == "--scanner-binary" {
                     if scanner_binary.replace(PathBuf::from(value)).is_some() {
                         return Err("Scanner binary specified more than once.".into());
+                    }
+                } else if args[i] == "--trufflehog-binary" {
+                    if trufflehog_binary.replace(PathBuf::from(value)).is_some() {
+                        return Err("TruffleHog binary specified more than once.".into());
                     }
                 } else if args[i] == "--git-binary" {
                     if git_binary.replace(PathBuf::from(value)).is_some() {
@@ -56,9 +61,9 @@ fn create(args: &[String]) -> Result<String, String> {
     if scanner_binary.is_some() != git_binary.is_some() {
         return Err("Pinned plans require both --scanner-binary and --git-binary.".into());
     }
-    let pinned = match scanner_binary {
+    let mut pinned = match scanner_binary.as_deref() {
         Some(path) => Some(
-            sherlock_scan::PinnedGitleaks::from_binaries(&path, git_binary.as_deref().unwrap())
+            sherlock_scan::PinnedGitleaks::from_binaries(path, git_binary.as_deref().unwrap())
                 .map_err(|_| {
                     "Could not pin the selected trusted direct scanner and Git binaries."
                 })?,
@@ -113,13 +118,28 @@ fn create(args: &[String]) -> Result<String, String> {
         "both" => Scanner::Both,
         _ => return Err("Invalid saved scanner selection.".into()),
     };
-    // Do not forward scanner output or stderr; they may contain secrets.
-    if pinned.is_some() && scanner != Scanner::Gitleaks {
-        return Err(
-            "Pinned plans currently support Gitleaks only; select it with scan --scanner gitleaks."
-                .into(),
+    drop(git);
+    if let Some(path) = scanner_binary.as_deref() {
+        pinned = Some(
+            sherlock_scan::PinnedGitleaks::from_selection(
+                path,
+                trufflehog_binary.as_deref(),
+                git_binary.as_deref().unwrap(),
+                scanner,
+            )
+            .map_err(|_| "Could not pin selected scanner binaries.")?,
         );
+    } else if trufflehog_binary.is_some() {
+        return Err("TruffleHog binary requires pinned scanner and Git binaries.".into());
     }
+    let git = pinned
+        .as_ref()
+        .map(|scanner| {
+            sherlock_git::GitContext::new(scanner.git_executable(), scanner.private_directory())
+        })
+        .transpose()
+        .map_err(|_| "Could not initialize trusted Git.")?;
+    // Do not forward scanner output or stderr; they may contain secrets.
     let mut findings = match &pinned {
         Some(scanner) => scanner.scan(&repo),
         None => sherlock_scan::scan(&repo, scanner),
@@ -191,6 +211,11 @@ fn create(args: &[String]) -> Result<String, String> {
             scanner.profile().profile.contains(value)
                 || scanner.profile().executable_sha256.contains(value)
                 || scanner.profile().git_sha256.contains(value)
+                || scanner
+                    .profile()
+                    .trufflehog_sha256
+                    .as_deref()
+                    .is_some_and(|digest| digest.contains(value))
         }) {
             return Err(
                 "Scanner profile metadata contains a detected value and cannot be stored safely."
@@ -309,9 +334,9 @@ fn show(args: &[String]) -> Result<String, String> {
 
 pub(super) fn display(plan: &Plan, id: &str, json: bool) -> String {
     let capability = if plan.pinned_scanner.is_some() {
-        "Pinned Gitleaks uses built-in rules only: repository custom rules and ignore files are excluded. Trusted direct scanner and Git binaries are snapshotted; source clone configuration, Git helpers and runtime remain trust boundaries. Private mirrors contain sensitive history and can remain after abrupt termination."
+        "Pinned scanners use fixed defaults; Gitleaks custom rules and ignore files are excluded and TruffleHog verification is disabled. Trusted direct scanner and Git binaries are snapshotted; source clone configuration, Git helpers and runtime remain trust boundaries. Private mirrors contain sensitive history and can remain after abrupt termination."
     } else {
-        "This plan is a preview only. An executable plan requires --scanner-binary and --git-binary pointing to trusted direct binaries."
+        "This plan is a preview only. An executable plan requires trusted direct scanner and Git binaries. Select both scanner binaries when using both scanners."
     };
     if json {
         return serde_json::to_string_pretty(&serde_json::json!({

@@ -8,15 +8,15 @@ and does not accept `--repo`.
 
 ## Choose a scanner profile
 
-Executable plans currently support only a pinned Gitleaks profile. Select
-trusted **direct native** Gitleaks and Git executables and use the same binaries
+Executable plans support pinned Gitleaks, TruffleHog, and combined profiles. Select
+trusted **direct native** scanner and Git executables and use the same binaries
 for scan, propose, plan, and apply. Resolve package-manager shims to their real
 executables. Sherlock rejects scripts and known shim paths, but cannot reliably
 recognize every native launcher.
 
-The pinned profile uses built-in Gitleaks rules and excludes repository custom
-rules, ignore files, and inline allow comments. Ordinary scans, including
-TruffleHog and `both`, can produce review-only plans; they cannot be applied.
+The pinned Gitleaks profile uses built-in rules and excludes repository custom
+rules, ignore files, and inline allow comments. TruffleHog verification is disabled.
+Ordinary unpinned scans can produce review-only plans; they cannot be applied.
 Explain this difference and retain visibility of findings outside the pinned
 profile. Source clone configuration, Git helpers, dynamic libraries, and the
 runtime remain trust boundaries.
@@ -39,6 +39,11 @@ sherlock-cli propose --repo "$REPO" --id "$FINDING_ID" --decision redact --scann
 sherlock-cli plan create --repo "$REPO" --ref "$FULL_REF" --scanner-binary "$GITLEAKS_BIN" --git-binary "$GIT_BIN" --json
 sherlock-cli plan show "$PLAN_ID" --json
 ```
+
+For TruffleHog alone, use `--scanner trufflehog` on scan and pass its direct
+binary as `--scanner-binary` throughout. For both, use `--scanner both`, pass
+Gitleaks as `--scanner-binary`, and pass TruffleHog as `--trufflehog-binary`
+throughout scan, propose, plan, and apply.
 
 Repeat `--ref` to select multiple branches. Planning requires complete finding
 identities and explicit proposals for accepted desktop reviews. The plan binds

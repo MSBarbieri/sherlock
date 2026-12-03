@@ -18,6 +18,7 @@ struct Options {
     id: Option<String>,
     repo: Option<PathBuf>,
     scanner_binary: Option<PathBuf>,
+    trufflehog_binary: Option<PathBuf>,
     git_binary: Option<PathBuf>,
     json: bool,
     yes: bool,
@@ -46,6 +47,15 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 }
                 opts.scanner_binary = Some(PathBuf::from(
                     args.get(i).ok_or("--scanner-binary requires a path.")?,
+                ));
+            }
+            "--trufflehog-binary" => {
+                i += 1;
+                if opts.trufflehog_binary.is_some() {
+                    return Err("TruffleHog binary specified more than once.".into());
+                }
+                opts.trufflehog_binary = Some(PathBuf::from(
+                    args.get(i).ok_or("--trufflehog-binary requires a path.")?,
                 ));
             }
             "--git-binary" => {
@@ -118,7 +128,7 @@ fn confirm(
     if opts.json {
         eprintln!(
             "{}",
-            serde_json::json!({"schema_version":1,"type":"plan","plan_id":id,"plan":plan,"finding_details":details,"warning":"Pinned Gitleaks uses built-in rules only; repository custom rules and ignore files are excluded. The direct scanner binary, Git and runtime are trusted."})
+            serde_json::json!({"schema_version":1,"type":"plan","plan_id":id,"plan":plan,"finding_details":details,"warning":"Pinned scanners use fixed defaults; Gitleaks custom rules and ignore files are excluded, and TruffleHog verification is disabled. The direct scanner binaries, Git and runtime are trusted."})
         );
     } else {
         eprintln!("{}", planning::display(plan, id, false));
@@ -175,13 +185,24 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     let profile = plan
         .pinned_scanner
         .as_ref()
-        .ok_or("This preview cannot be applied; create a pinned Gitleaks plan first.")?;
-    let binary = opts.scanner_binary.as_deref().ok_or("--scanner-binary requires the same trusted direct Gitleaks executable used to create the plan.")?;
+        .ok_or("This preview cannot be applied; create a pinned scanner plan first.")?;
+    let binary = opts.scanner_binary.as_deref().ok_or("--scanner-binary requires the same trusted direct scanner executable used to create the plan.")?;
     let git_binary = opts.git_binary.as_deref().ok_or(
         "--git-binary requires the trusted direct Git executable used to create the plan.",
     )?;
-    let pinned = sherlock_scan::PinnedGitleaks::from_binaries(binary, git_binary)
-        .map_err(|_| "Could not pin the selected trusted direct Gitleaks binary.")?;
+    let selection = match plan.scanner.as_str() {
+        "gitleaks" => sherlock_scan::Scanner::Gitleaks,
+        "trufflehog" => sherlock_scan::Scanner::TruffleHog,
+        "both" => sherlock_scan::Scanner::Both,
+        _ => return Err("Invalid scanner selection in plan.".into()),
+    };
+    let pinned = sherlock_scan::PinnedGitleaks::from_selection(
+        binary,
+        opts.trufflehog_binary.as_deref(),
+        git_binary,
+        selection,
+    )
+    .map_err(|_| "Could not pin the selected trusted direct scanner binaries.")?;
     if pinned.profile() != profile {
         return Err("Scanner binary or profile changed; create a new plan.".into());
     }
@@ -198,9 +219,6 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
         .scanner
         .as_deref()
         .ok_or("Scan the repository before applying a plan.")?;
-    if scanner_name != "gitleaks" {
-        return Err("Pinned plans require Gitleaks only.".into());
-    }
     let reviews = sherlock_reviews::ReviewStore::standard()
         .map_err(|_| "Could not open accepted reviews.")?;
     let mut findings = pinned
@@ -258,7 +276,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     let acknowledged = confirm(&opts, &plan, id, &identified)?;
     // Keep proposals and accepted reviews stable from final rescan through mutation.
     // Locks are acquired in a consistent order: investigation, then reviews.
-    let result = store.with_locked_snapshot(|current, identify, fingerprint| {
+    let result = store.with_locked_snapshot(|current, identify, fingerprint, invalidate| {
         if current != &state {
             return Err("Investigation changed; create a new plan.".into());
         }
@@ -300,6 +318,9 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
             &git,
         )
         .map_err(|_| "Plan is stale or a finding is unavailable; create a new plan.")?;
+        // Consume the approved snapshot durably before starting any rewrite. If
+        // publication is interrupted, the old plan cannot be reused silently.
+        invalidate().map_err(|_| "Could not invalidate the plan before applying it.")?;
         Ok(apply::apply(
             ApplyInput {
                 repo: &repo,

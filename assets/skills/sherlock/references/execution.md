@@ -18,6 +18,8 @@ sherlock-cli apply "$PLAN_ID" --repo "$REPO" --scanner-binary "$GITLEAKS_BIN" --
 confirmation requires an interactive terminal. If classifications conflict,
 add `--acknowledge-conflicts` with `--yes` only after the person has reviewed
 and approved those conflicts. Use the same trusted direct binaries as the plan.
+For TruffleHog alone pass its binary as `--scanner-binary`. For both pass
+Gitleaks as `--scanner-binary` and TruffleHog as `--trufflehog-binary`.
 
 In JSON mode, plan and progress events go to stderr; the final result goes to
 stdout. Check the exit status and report created refs, each exact-value and

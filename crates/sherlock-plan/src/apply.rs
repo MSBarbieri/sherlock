@@ -165,11 +165,16 @@ pub fn apply(
     if input.expected_plan_id != id {
         return Err("Plan identifier does not match approval".into());
     }
+    let selection = match input.pinned_scanner.selection() {
+        sherlock_scan::Scanner::Gitleaks => "gitleaks",
+        sherlock_scan::Scanner::TruffleHog => "trufflehog",
+        sherlock_scan::Scanner::Both => "both",
+    };
     if input.plan.pinned_scanner.as_ref() != Some(input.pinned_scanner.profile())
-        || input.scanner != "gitleaks"
+        || input.scanner != selection
     {
         return Err(
-            "Plan requires the same trusted direct Gitleaks binary and pinned profile".into(),
+            "Plan requires the same trusted direct scanner binaries and pinned profile".into(),
         );
     }
     let git = sherlock_git::GitContext::new(
@@ -263,10 +268,6 @@ pub fn apply(
                     }
                 }
             })?;
-    let operation_record_saved = matches!(
-        prepared.operation_record,
-        sherlock_git::OperationRecord::Saved(_)
-    );
     progress(Progress::BranchesCreated {
         count: prepared.refs.len(),
     });
@@ -374,13 +375,31 @@ pub fn apply(
     progress(Progress::Complete {
         selected_value_checks_passed: verified,
     });
-    Ok(ApplyResult {
+    let mut result = ApplyResult {
         plan_id: mask(&id),
         branches,
         selected_value_checks_passed: verified,
         review_decisions_saved,
-        operation_record_saved,
-    })
+        operation_record_saved: true,
+    };
+    result.operation_record_saved = match &prepared.operation_record {
+        sherlock_git::OperationRecord::Saved(path) => save_verification(path, &result).is_ok(),
+        _ => false,
+    };
+    Ok(result)
+}
+
+fn save_verification(path: &Path, result: &ApplyResult) -> Result<(), String> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .map_err(|_| "Could not open operation record".to_owned())?;
+    let json =
+        serde_json::to_string(result).map_err(|_| "Could not serialize verification".to_owned())?;
+    writeln!(file, "verification {json}")
+        .and_then(|_| file.sync_all())
+        .map_err(|_| "Could not save verification".to_owned())
 }
 
 fn mask_values(text: &str, secrets: &[String]) -> String {
@@ -538,6 +557,16 @@ mod tests {
         assert_eq!(result.branches.len(), 1);
         assert_eq!(result.branches[0].exact_value_check, CheckStatus::Passed);
         assert!(result.review_decisions_saved);
+        assert!(result.operation_record_saved);
+        let record = std::fs::read_dir(repo.join(".git/sherlock/apply-results"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let record = std::fs::read_to_string(record.path()).unwrap();
+        assert!(record.contains(&format!("\"plan_id\":\"{plan_id}\"")));
+        assert!(record.contains("\"scanner_exact_value_check\":\"incomplete\""));
+        assert!(!record.contains(secret));
         assert!(!serde_json::to_string(&result).unwrap().contains(secret));
         assert!(!serde_json::to_string(&events).unwrap().contains(secret));
         assert_eq!(

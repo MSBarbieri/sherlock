@@ -38,10 +38,9 @@ acknowledges a finding without redacting it. Proposals are separate from the
 desktop's accepted reviews until an approved plan is applied. Proposing does
 not rewrite history.
 
-For an executable plan, use the same pinned Gitleaks profile for scan and
+For an executable plan, use the same pinned scanner profile for scan and
 propose as for planning. Read [Planning](planning.md) before selecting that
-profile. An ordinary combined scan can find TruffleHog-only results outside the
-pinned profile; keep those findings visible rather than dropping them.
+profile. Keep findings from each selected scanner visible.
 
 ## Common mistakes
 

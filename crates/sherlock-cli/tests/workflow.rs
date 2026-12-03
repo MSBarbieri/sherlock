@@ -2,6 +2,78 @@
 
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
+#[test]
+#[ignore = "requires SHERLOCK_REAL_TRUFFLEHOG, SHERLOCK_REAL_GITLEAKS, and SHERLOCK_REAL_GIT"]
+fn pinned_trufflehog_and_both_apply() {
+    let truffle = std::env::var("SHERLOCK_REAL_TRUFFLEHOG").unwrap();
+    let leaks = std::env::var("SHERLOCK_REAL_GITLEAKS").unwrap();
+    let git_binary = std::env::var("SHERLOCK_REAL_GIT").unwrap();
+    for selection in ["trufflehog", "both"] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let home = temp.path().join("home");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        git(&repo, &["init", "-q"]);
+        let secret = "ghp_tN3h8Jq1Mx9P0c7bR6wV5e4Y2uI1oA9sD8fG";
+        fs::write(
+            repo.join("credentials.txt"),
+            format!("GITHUB_TOKEN={secret}\n"),
+        )
+        .unwrap();
+        git(&repo, &["add", "credentials.txt"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        );
+        let branch = git(&repo, &["symbolic-ref", "HEAD"]);
+        let primary = if selection == "both" {
+            &leaks
+        } else {
+            &truffle
+        };
+        let run = |args: &[&str]| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_sherlock-cli"));
+            command
+                .current_dir(&repo)
+                .env("HOME", &home)
+                .env("XDG_DATA_HOME", home.join("data"))
+                .args(args)
+                .args(["--scanner-binary", primary, "--git-binary", &git_binary]);
+            if selection == "both" {
+                command.args(["--trufflehog-binary", &truffle]);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(secret));
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+        };
+        let scan = run(&["scan", "--scanner", selection, "--json"]);
+        let findings = scan["findings"].as_array().unwrap();
+        assert!(!findings.is_empty(), "{selection} detected no findings");
+        for finding in findings {
+            let id = finding["id"].as_str().unwrap();
+            run(&["propose", "--id", id, "--decision", "redact", "--json"]);
+        }
+        let plan = run(&["plan", "create", "--ref", &branch, "--json"]);
+        let id = plan["plan_id"].as_str().unwrap();
+        let result = run(&["apply", id, "--yes", "--json"]);
+        assert_eq!(result["result"]["selected_value_checks_passed"], true);
+    }
+}
+
 fn git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .current_dir(repo)
@@ -177,6 +249,39 @@ fn pinned_real_scanner_workflow(exercise_apply: bool) {
         "--json",
     ]);
     assert_eq!(result["result"]["selected_value_checks_passed"], true);
+    assert_eq!(result["result"]["operation_record_saved"], true);
+    let record = fs::read_dir(repo.join(".git/sherlock/apply-results"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let record = fs::read_to_string(record.path()).unwrap();
+    assert!(record.contains(&format!("\"plan_id\":\"{id}\"")));
+    assert!(!record.contains(secret));
+    let retry = invoke(&[
+        "apply",
+        id,
+        "--scanner-binary",
+        &scanner,
+        "--git-binary",
+        &git_binary,
+        "--yes",
+        "--json",
+    ]);
+    assert!(!retry.status.success());
+    assert_eq!(
+        git(
+            &repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/heads/sherlock-redacted/"
+            ]
+        )
+        .lines()
+        .count(),
+        1
+    );
     assert_eq!(git(&repo, &["symbolic-ref", "HEAD"]), branch);
 }
 

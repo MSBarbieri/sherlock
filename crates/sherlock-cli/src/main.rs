@@ -20,10 +20,10 @@ mod skill;
 const HELP: &str = "\
 Sherlock CLI
 
-Usage: sherlock-cli scan [--repo PATH] [--scanner gitleaks|trufflehog|both] [--scanner-binary PATH --git-binary PATH] [--json] [--explicit]
-       sherlock-cli propose --id ID --decision redact|false-positive|accepted-risk|unreviewed [--repo PATH] [--scanner-binary PATH --git-binary PATH] [--json]
-       sherlock-cli plan create --ref FULL_REF [--ref FULL_REF ...] [--repo PATH] [--scanner-binary PATH --git-binary PATH] [--json]
-       sherlock-cli apply PLAN_ID --scanner-binary PATH --git-binary PATH [--repo PATH] [--yes] [--acknowledge-conflicts] [--json]
+Usage: sherlock-cli scan [--repo PATH] [--scanner gitleaks|trufflehog|both] [--scanner-binary PATH --git-binary PATH] [--trufflehog-binary PATH] [--json] [--explicit]
+       sherlock-cli propose --id ID --decision redact|false-positive|accepted-risk|unreviewed [--repo PATH] [--scanner-binary PATH --git-binary PATH] [--trufflehog-binary PATH] [--json]
+       sherlock-cli plan create --ref FULL_REF [--ref FULL_REF ...] [--repo PATH] [--scanner-binary PATH --git-binary PATH] [--trufflehog-binary PATH] [--json]
+       sherlock-cli apply PLAN_ID --scanner-binary PATH --git-binary PATH [--trufflehog-binary PATH] [--repo PATH] [--yes] [--acknowledge-conflicts] [--json]
        sherlock-cli plan show PLAN_ID [--json]
        sherlock-cli plan list [--repo PATH] [--json]
        sherlock-cli plan delete PLAN_ID [--repo PATH] [--json]
@@ -35,7 +35,9 @@ Scan committed repository history with installed scanners. Detected values are m
 by default. --explicit reveals values in this command's output, including JSON.
 Paths and other metadata can also be sensitive. Findings are not persisted by scan.
 Pinned Gitleaks uses built-in rules only and excludes repository custom rules and
-ignore files. Apply requires an explicitly approved pinned plan.
+ignore files. For both, --scanner-binary selects Gitleaks and --trufflehog-binary
+selects TruffleHog; for either scanner alone, --scanner-binary selects that scanner.
+Apply requires an explicitly approved pinned plan.
 ";
 
 #[derive(Default)]
@@ -43,6 +45,7 @@ struct Options {
     repo: Option<PathBuf>,
     scanner: Option<Scanner>,
     scanner_binary: Option<PathBuf>,
+    trufflehog_binary: Option<PathBuf>,
     git_binary: Option<PathBuf>,
     json: bool,
     explicit: bool,
@@ -84,6 +87,15 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 }
                 opts.git_binary = Some(PathBuf::from(
                     args.get(i).ok_or("--git-binary requires a path")?,
+                ));
+            }
+            "--trufflehog-binary" => {
+                i += 1;
+                if opts.trufflehog_binary.is_some() {
+                    return Err("TruffleHog binary specified more than once".into());
+                }
+                opts.trufflehog_binary = Some(PathBuf::from(
+                    args.get(i).ok_or("--trufflehog-binary requires a path")?,
                 ));
             }
             _ => return Err("Unknown argument. Run sherlock-cli --help for usage.".into()),
@@ -292,6 +304,7 @@ fn main() -> ExitCode {
                     if args[i] == "--repo"
                         || args[i] == "--scanner-binary"
                         || args[i] == "--git-binary"
+                        || args[i] == "--trufflehog-binary"
                     {
                         i += 1;
                         opts_args.push(args.get(i).ok_or("--repo requires a path")?.clone());
@@ -314,7 +327,7 @@ fn main() -> ExitCode {
                 Some("unreviewed") => sherlock_domain::Review::Unreviewed,
                 _ => return Err("Choose a valid --decision.".into()),
             };
-            let pinned = match opts.scanner_binary.as_deref() {
+            let mut pinned = match opts.scanner_binary.as_deref() {
                 Some(path) => Some(
                     sherlock_scan::PinnedGitleaks::from_binaries(
                         path,
@@ -348,13 +361,21 @@ fn main() -> ExitCode {
                 Some("both") => Scanner::Both,
                 _ => return Err("Scan the repository before proposing a decision.".into()),
             };
-            let findings = match &pinned {
-                Some(pinned) if scanner == Scanner::Gitleaks => pinned.scan(&repo),
-                Some(_) => {
-                    return Err(
-                        "Pinned proposals require saved Gitleaks-only scanner selection.".into(),
+            if let Some(path) = opts.scanner_binary.as_deref() {
+                pinned = Some(
+                    sherlock_scan::PinnedGitleaks::from_selection(
+                        path,
+                        opts.trufflehog_binary.as_deref(),
+                        opts.git_binary.as_deref().unwrap(),
+                        scanner,
                     )
-                }
+                    .map_err(|_| "Could not pin trusted scanner and Git binaries.")?,
+                );
+            } else if opts.trufflehog_binary.is_some() {
+                return Err("TruffleHog binary requires pinned scanner and Git binaries.".into());
+            }
+            let findings = match &pinned {
+                Some(pinned) => pinned.scan(&repo),
                 None => sherlock_scan::scan(&repo, scanner),
             }
             .map_err(|_| "Scan failed; proposal was not saved.")?;
@@ -380,16 +401,15 @@ fn main() -> ExitCode {
                 .propose_if_revision(matching[0], review, state.revision)
                 .map_err(|_| "Investigation changed or proposal could not be saved.")?;
             return if opts.json {
-                Ok(serde_json::json!({"schema_version":1,"id":id,"proposal":decision,"scanner_profile":if opts.scanner_binary.is_some() {"pinned_gitleaks_builtin_only"} else {"standard"}}).to_string())
+                Ok(serde_json::json!({"schema_version":1,"id":id,"proposal":decision,"scanner_profile":pinned.as_ref().map(|p| p.profile().profile.as_str()).unwrap_or("standard")}).to_string())
             } else {
                 Ok(format!(
                     "Saved proposal for {id}: {} (scanner profile: {})",
                     decision.unwrap_or(""),
-                    if opts.scanner_binary.is_some() {
-                        "pinned Gitleaks built-in rules only"
-                    } else {
-                        "standard"
-                    }
+                    pinned
+                        .as_ref()
+                        .map(|p| p.profile().profile.as_str())
+                        .unwrap_or("standard")
                 ))
             };
         }
@@ -400,15 +420,25 @@ fn main() -> ExitCode {
         if opts.scanner_binary.is_some() != opts.git_binary.is_some() {
             return Err("Pinned scans require both --scanner-binary and --git-binary.".into());
         }
+        let selected = if opts.scanner_binary.is_some() {
+            opts.scanner.unwrap_or(Scanner::Gitleaks)
+        } else {
+            scanner_or_default(opts.scanner)?
+        };
         let pinned = match opts.scanner_binary.as_deref() {
             Some(path) => Some(
-                sherlock_scan::PinnedGitleaks::from_binaries(
+                sherlock_scan::PinnedGitleaks::from_selection(
                     path,
+                    opts.trufflehog_binary.as_deref(),
                     opts.git_binary.as_deref().unwrap(),
+                    selected,
                 )
                 .map_err(|_| "Could not pin trusted scanner and Git binaries.")?,
             ),
-            None => None,
+            None if opts.trufflehog_binary.is_none() => None,
+            None => {
+                return Err("TruffleHog binary requires pinned scanner and Git binaries.".into())
+            }
         };
         let repo = match &pinned {
             Some(scanner) => {
@@ -425,14 +455,7 @@ fn main() -> ExitCode {
             }
             None => repository(opts.repo.as_deref())?,
         };
-        let scanner = if opts.scanner_binary.is_some() {
-            if opts.scanner.is_some() && opts.scanner != Some(Scanner::Gitleaks) {
-                return Err("Pinned scans support Gitleaks only.".into());
-            }
-            Scanner::Gitleaks
-        } else {
-            scanner_or_default(opts.scanner)?
-        };
+        let scanner = selected;
         let store =
             InvestigationStore::standard(&repo).map_err(|_| "Could not open investigation.")?;
         let current = store.load().map_err(|_| "Could not load investigation.")?;
@@ -484,7 +507,7 @@ fn main() -> ExitCode {
             &state.proposals,
         );
         if opts.scanner_binary.is_some() {
-            let warning = "Pinned Gitleaks uses built-in rules only; repository custom rules and ignore files are excluded. Trusted direct scanner and Git binaries are snapshotted. Source clone configuration, Git helpers and runtime remain trust boundaries. Private mirrors contain sensitive history and can remain after abrupt termination.";
+            let warning = "Pinned scanners use fixed defaults; Gitleaks repository rules, ignore files and inline allowances are excluded. TruffleHog credential verification is disabled. Trusted direct scanner and Git binaries are snapshotted. Source clone configuration, Git helpers and runtime remain trust boundaries. Private mirrors contain sensitive history and can remain after abrupt termination.";
             if opts.json {
                 let mut value: serde_json::Value =
                     serde_json::from_str(&rendered).map_err(|_| "Could not encode scan output")?;
