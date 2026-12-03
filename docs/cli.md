@@ -20,4 +20,4 @@ Use `plan list` to list plan identifiers for the current repository, and `plan d
 
 Plans bind the complete set of identified findings, keyed scanner-evidence fingerprints, accepted reviews, and, for pinned plans, both binary digests and the fixed scanner profile. Previews created by earlier plan formats must be regenerated. Ordinary unpinned plans are review-only.
 
-Use `skill` to print the bundled agent guidance and `skill install --project` or `skill install --global` to install it. Installation refuses to overwrite an existing skill. Refer to `--help` for the currently available interface; planned functionality is described in [the design](cli-and-agent-design.md).
+Use `skill` to print the bundled agent entry point and `skill reference investigation`, `planning`, or `execution` to print a focused reference. `skill install --project` or `skill install --global` installs the complete bundle without overwriting an existing skill. Refer to `--help` for the currently available interface; planned functionality is described in [the design](cli-and-agent-design.md).

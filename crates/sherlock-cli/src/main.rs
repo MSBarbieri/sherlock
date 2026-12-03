@@ -28,6 +28,7 @@ Usage: sherlock-cli scan [--repo PATH] [--scanner gitleaks|trufflehog|both] [--s
        sherlock-cli plan list [--repo PATH] [--json]
        sherlock-cli plan delete PLAN_ID [--repo PATH] [--json]
        sherlock-cli skill
+       sherlock-cli skill reference investigation|planning|execution
        sherlock-cli skill install --project|--global
 
 Scan committed repository history with installed scanners. Detected values are masked
@@ -245,6 +246,11 @@ fn main() -> ExitCode {
         if args[0] == "skill" {
             return match &args[1..] {
                 [] => Ok(skill::text().to_owned()),
+                [action, name] if action == "reference" => {
+                    skill::reference(name).map(str::to_owned).ok_or_else(|| {
+                        "Choose a skill reference: investigation, planning, or execution.".into()
+                    })
+                }
                 [action, scope] if action == "install" => {
                     let base = match scope.as_str() {
                         "--project" => repository(None)?.join(".agents/skills"),
@@ -262,7 +268,9 @@ fn main() -> ExitCode {
                         .map_err(|e| format!("Could not install skill: {e}"))?;
                     Ok(format!("Installed skill at {}", installed.display()))
                 }
-                _ => Err("Use skill or skill install --project|--global.".into()),
+                _ => Err(
+                    "Use skill, skill reference NAME, or skill install --project|--global.".into(),
+                ),
             };
         }
         if args[0] == "propose" {
