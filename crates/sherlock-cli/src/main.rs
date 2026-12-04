@@ -40,6 +40,27 @@ selects TruffleHog; for either scanner alone, --scanner-binary selects that scan
 Apply requires an explicitly approved pinned plan.
 ";
 
+fn command_help(args: &[String]) -> Option<&'static str> {
+    let words: Vec<&str> = args
+        .iter()
+        .take_while(|arg| !arg.starts_with('-'))
+        .map(String::as_str)
+        .collect();
+    match words.as_slice() {
+        [] => Some(HELP),
+        ["scan"] => Some("Usage: sherlock-cli scan [--repo PATH] [--scanner gitleaks|trufflehog|both] [--scanner-binary PATH --git-binary PATH] [--trufflehog-binary PATH] [--json] [--explicit]\n\nScan committed history. Values are masked unless --explicit is supplied.\nExample: sherlock-cli scan --scanner gitleaks\n"),
+        ["propose"] => Some("Usage: sherlock-cli propose --id ID --decision redact|false-positive|accepted-risk|unreviewed [--repo PATH] [--scanner-binary PATH --git-binary PATH] [--trufflehog-binary PATH] [--json]\n\nSave a proposed decision for a finding from the latest scan.\nExample: sherlock-cli propose --id FINDING_ID --decision redact\n"),
+        ["plan"] => Some("Usage: sherlock-cli plan create|show|list|delete [OPTIONS]\n\nUse sherlock-cli plan COMMAND --help for command-specific usage.\n"),
+        ["plan", "create"] => Some("Usage: sherlock-cli plan create --ref FULL_REF [--ref FULL_REF ...] [--repo PATH] [--scanner-binary PATH --git-binary PATH] [--trufflehog-binary PATH] [--json]\n\nCreate a reviewable plan from proposed decisions. Pinned binaries are required for an executable plan.\nExample: sherlock-cli plan create --ref refs/heads/main\n"),
+        ["plan", "show"] => Some("Usage: sherlock-cli plan show PLAN_ID [--json]\n\nShow a saved plan for review.\n"),
+        ["plan", "list"] => Some("Usage: sherlock-cli plan list [--repo PATH] [--json]\n\nList saved plans for the repository.\n"),
+        ["plan", "delete"] => Some("Usage: sherlock-cli plan delete PLAN_ID [--repo PATH] [--json]\n\nDelete a saved local plan.\n"),
+        ["apply"] => Some("Usage: sherlock-cli apply PLAN_ID --scanner-binary PATH --git-binary PATH [--trufflehog-binary PATH] [--repo PATH] [--yes] [--acknowledge-conflicts] [--json]\n\nApply an approved pinned plan and verify the resulting redacted branches.\n"),
+        ["skill"] | ["skill", "reference"] | ["skill", "install"] => Some("Usage: sherlock-cli skill [reference investigation|planning|execution | install --project|--global]\n\nShow, inspect, or install the bundled agent skill.\n"),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct Options {
     repo: Option<PathBuf>,
@@ -231,8 +252,16 @@ fn render(
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
-        print!("{HELP}");
-        return ExitCode::SUCCESS;
+        return match command_help(&args) {
+            Some(help) => {
+                print!("{help}");
+                ExitCode::SUCCESS
+            }
+            None => {
+                eprintln!("Error: Unknown command. Run sherlock-cli --help for usage.");
+                ExitCode::FAILURE
+            }
+        };
     }
     let json = args.iter().any(|a| a == "--json");
     if args[0] == "apply" {
@@ -579,6 +608,14 @@ mod tests {
             )
             .contains("aba"));
         }
+    }
+    #[test]
+    fn help_is_specific_to_nested_commands() {
+        let args = vec!["plan".into(), "create".into(), "--help".into()];
+        let help = command_help(&args).unwrap();
+        assert!(help.contains("plan create --ref"));
+        assert!(!help.contains("plan delete"));
+        assert!(command_help(&["plan".into(), "unknown".into(), "--help".into()]).is_none());
     }
     #[test]
     fn rejects_unknown_scanner() {
