@@ -4,11 +4,15 @@
 
 Make the existing scan → propose → plan → apply workflow easier for a person to use, and add a separate, recoverable way to replace local branches with verified redacted branches. Keep secrets masked by default and preserve explicit human approval for consequential actions. This document records the design; it does not claim these behaviors are implemented.
 
+Track delivery in [Deliver the human-friendly and recoverable CLI iteration](https://github.com/MSBarbieri/sherlock/issues/39). The [wayfinder map](https://github.com/MSBarbieri/sherlock/issues/38) tracks the remaining decisions about interruption recovery, workspace-manager compatibility, and scanner shims. Existing work on shared workflows, investigation cleanup, and apply outcomes remains open in [shared investigation and remediation workflows](https://github.com/MSBarbieri/sherlock/issues/30), [CLI investigations and proposals](https://github.com/MSBarbieri/sherlock/issues/31), and [apply progress and verification outcomes](https://github.com/MSBarbieri/sherlock/issues/34).
+
+Architectural decisions: [discover scanners while binding plans to their identity](adr/0001-discover-scanners-bind-plans.md) and [replace local branches with recovery references](adr/0002-recoverable-local-branch-replacement.md).
+
 ## Scanner discovery
 
 - Discover Gitleaks and TruffleHog on `PATH`. By default use both when available, or the available scanner when only one is found; report the selection and any missing scanner.
 - A person may select specific scanner executables. If a requested scanner cannot be found, ask for its path or explain how to provide one. Resolve version-manager shims to the actual executable when possible; otherwise ask for the direct path.
-- Avoid requiring users to repeat binary paths. Record the scanner executables and profile used by a plan. If their identity changes before apply, stop and require a new plan rather than silently using different tools.
+- Discover Git for the workflow as well, with an explicit-path fallback. Avoid requiring users to repeat binary paths. Record the scanner and Git executable identities and scanner profile used by a plan. If an identity changes before apply, stop and require a new plan rather than silently using different tools.
 
 ## Human-facing commands
 
