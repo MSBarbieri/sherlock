@@ -276,10 +276,7 @@ fn pinned_real_scanner_workflow(exercise_apply: bool) {
         ]
     )
     .is_empty());
-    // History must be durable before publishing any rewritten refs.
-    fs::create_dir_all(repo.join(".git/sherlock")).unwrap();
-    fs::write(repo.join(".git/sherlock/history"), b"unavailable").unwrap();
-    let unavailable = invoke(&[
+    let result = run(&[
         "apply",
         id,
         "--scanner-binary",
@@ -289,55 +286,8 @@ fn pinned_real_scanner_workflow(exercise_apply: bool) {
         "--yes",
         "--json",
     ]);
-    assert!(!unavailable.status.success());
-    assert!(git(
-        &repo,
-        &[
-            "for-each-ref",
-            "--format=%(refname)",
-            "refs/heads/sherlock-redacted/"
-        ]
-    )
-    .is_empty());
-    fs::remove_file(repo.join(".git/sherlock/history")).unwrap();
-    let result = run(&[
-        "apply",
-        "--scanner-binary",
-        &scanner,
-        "--git-binary",
-        &git_binary,
-        "--yes",
-        "--json",
-    ]);
     assert_eq!(result["result"]["selected_value_checks_passed"], true);
     assert_eq!(result["result"]["operation_record_saved"], true);
-    // Read history in a separate process after the rewrite has completed.
-    let history = Command::new(env!("CARGO_BIN_EXE_sherlock-cli"))
-        .current_dir(&repo)
-        .env("HOME", &home)
-        .env("XDG_DATA_HOME", home.join("data"))
-        .args(["history", "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        history.status.success(),
-        "{}",
-        String::from_utf8_lossy(&history.stderr)
-    );
-    let history_text = String::from_utf8(history.stdout).unwrap();
-    assert!(!history_text.contains(secret));
-    let history: serde_json::Value = serde_json::from_str(&history_text).unwrap();
-    assert_eq!(history["operations"].as_array().unwrap().len(), 1);
-    assert_eq!(history["operations"][0]["outcome"], "succeeded");
-    assert_eq!(history["operations"][0]["plan_id"], id);
-    assert_eq!(
-        history["operations"][0]["mappings"][0]["source"]["name"],
-        branch
-    );
-    assert_eq!(
-        history["operations"][0]["verification"]["selected_value_checks_passed"],
-        true
-    );
     let record = fs::read_dir(repo.join(".git/sherlock/apply-results"))
         .unwrap()
         .next()

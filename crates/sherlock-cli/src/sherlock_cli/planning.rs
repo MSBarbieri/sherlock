@@ -9,6 +9,13 @@ use std::{
     process::Command,
 };
 
+fn is_gitbutler_workspace_ref(name: &str) -> bool {
+    matches!(
+        name,
+        "refs/heads/gitbutler/workspace" | "refs/heads/gitbutler/integration"
+    )
+}
+
 pub fn run(command: super::args::PlanCommand) -> Result<String, String> {
     use super::args::PlanCommand;
     match command {
@@ -16,7 +23,6 @@ pub fn run(command: super::args::PlanCommand) -> Result<String, String> {
         PlanCommand::Show(opts) => show(opts),
         PlanCommand::List(opts) => super::plan_store::run_list(opts),
         PlanCommand::Delete(opts) => super::plan_store::run_delete(opts),
-        PlanCommand::ResetOrder(opts) => super::plan_store::run_reset_order(opts),
     }
 }
 
@@ -101,6 +107,12 @@ fn create(opts: super::args::PlanCreateArgs) -> Result<String, String> {
             1 => matches.remove(0),
             _ => return Err("A branch name is ambiguous; use its full ref.".into()),
         };
+        if is_gitbutler_workspace_ref(name) {
+            return Err(
+                "GitButler workspace refs are managed state; select an ordinary branch instead."
+                    .into(),
+            );
+        }
     }
     let unique: BTreeSet<_> = selected.iter().collect();
     if unique.len() != selected.len() {
@@ -158,6 +170,7 @@ fn create(opts: super::args::PlanCreateArgs) -> Result<String, String> {
         let names: Vec<String> = raw
             .lines()
             .filter(|s| !s.is_empty())
+            .filter(|s| !is_gitbutler_workspace_ref(s))
             .map(str::to_owned)
             .collect();
         if names.is_empty() {
@@ -404,13 +417,7 @@ fn create(opts: super::args::PlanCreateArgs) -> Result<String, String> {
     )?;
     let id = PlanStore::standard()
         .and_then(|s| s.save(&draft))
-        .map_err(|error| {
-            if error.starts_with("Plan ordering is inconsistent.") {
-                error
-            } else {
-                "Could not save plan.".to_owned()
-            }
-        })?;
+        .map_err(|_| "Could not save plan.")?;
     Ok(display(&draft, &id, json))
 }
 

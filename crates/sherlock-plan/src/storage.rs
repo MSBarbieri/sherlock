@@ -5,17 +5,13 @@
 //! requested identifier; it is not an authorization signature.
 use crate::Plan;
 use directories::ProjectDirs;
-use fs2::FileExt;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub struct PlanStore {
     directory: PathBuf,
 }
-
-const INCOMPLETE_ORDER: &str = "Plan ordering is inconsistent. Review `sherlock-cli plan reset-order --help` for recovery; resetting loses the order of all saved plans.";
 
 fn valid_identifier(id: &str) -> bool {
     id.len() == 64
@@ -50,65 +46,6 @@ impl PlanStore {
         Ok(())
     }
 
-    fn lock_order(&self) -> Result<fs::File, String> {
-        self.prepare_directory()?;
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.directory.join("order.lock"))
-            .map_err(|_| "Could not open plan ordering lock")?;
-        file.lock_exclusive()
-            .map_err(|_| "Could not lock plan ordering")?;
-        Ok(file)
-    }
-
-    fn order(&self) -> Result<Option<BTreeMap<String, u64>>, String> {
-        match fs::read(self.directory.join("order.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|_| INCOMPLETE_ORDER.into()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err("Could not read plan ordering index".into()),
-        }
-    }
-
-    fn write_order(&self, order: &BTreeMap<String, u64>) -> Result<(), String> {
-        let mut file = tempfile::NamedTempFile::new_in(&self.directory)
-            .map_err(|_| "Could not create plan ordering index")?;
-        serde_json::to_writer(&mut file, order)
-            .map_err(|_| "Could not encode plan ordering index")?;
-        file.as_file()
-            .sync_all()
-            .map_err(|_| "Could not sync plan ordering index")?;
-        file.persist(self.directory.join("order.json"))
-            .map_err(|_| "Could not save plan ordering index")?;
-        fs::File::open(&self.directory)
-            .and_then(|d| d.sync_all())
-            .map_err(|_| "Could not sync plan directory")?;
-        Ok(())
-    }
-
-    fn plan_ids(&self) -> Result<Vec<String>, String> {
-        let entries = match fs::read_dir(&self.directory) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-            Err(_) => return Err("Could not list saved plans".into()),
-        };
-        let mut result = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|_| "Could not list saved plans")?;
-            let name = entry.file_name();
-            if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".json")) {
-                if valid_identifier(id) {
-                    result.push(id.to_owned());
-                }
-            }
-        }
-        Ok(result)
-    }
-
     fn path(&self, identifier: &str) -> Result<PathBuf, String> {
         if !valid_identifier(identifier) {
             return Err("Invalid plan identifier".into());
@@ -120,27 +57,7 @@ impl PlanStore {
     pub fn save(&self, plan: &Plan) -> Result<String, String> {
         let identifier = plan.identifier()?;
         let path = self.path(&identifier)?;
-        let _lock = self.lock_order()?;
-        let mut order = match self.order()? {
-            Some(order) => {
-                let ids = self.plan_ids()?;
-                if ids.len() != order.len() || ids.iter().any(|id| !order.contains_key(id)) {
-                    return Err(INCOMPLETE_ORDER.into());
-                }
-                order
-            }
-            None => self.plan_ids()?.into_iter().map(|id| (id, 0)).collect(),
-        };
-        // Publish the baseline before the plan. An interrupted subsequent write
-        // leaves an unindexed plan, which latest() rejects rather than guessing.
-        self.write_order(&order)?;
-        let next = order
-            .values()
-            .copied()
-            .max()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or("Plan ordering index is full")?;
+        self.prepare_directory()?;
         let mut temp = tempfile::NamedTempFile::new_in(&self.directory)
             .map_err(|_| "Could not create temporary plan file")?;
         serde_json::to_writer(&mut temp, plan).map_err(|_| "Could not encode plan")?;
@@ -154,8 +71,6 @@ impl PlanStore {
                 "Could not save plan".to_string()
             }
         })?;
-        order.insert(identifier.clone(), next);
-        self.write_order(&order)?;
         Ok(identifier)
     }
 
@@ -213,74 +128,12 @@ impl PlanStore {
         Ok(ids)
     }
 
-    /// Select the latest plan using the durable insertion index. Older plans
-    /// predate the index and share an unknown rank; ties are never guessed.
-    pub fn latest(&self, repo: &Path) -> Result<Option<String>, String> {
-        let _lock = self.lock_order()?;
-        let order = self.order()?;
-        if let Some(order) = &order {
-            let all_ids = self.plan_ids()?;
-            if all_ids.len() != order.len() || all_ids.iter().any(|id| !order.contains_key(id)) {
-                return Err(INCOMPLETE_ORDER.into());
-            }
-        }
-        let ids = self.list(repo)?;
-        if ids.is_empty() {
-            return Ok(None);
-        }
-        if order.is_none() {
-            return Err(INCOMPLETE_ORDER.into());
-        }
-        let mut latest: Option<(u64, String)> = None;
-        let mut ambiguous = false;
-        for id in ids {
-            let rank = match &order {
-                Some(order) => *order.get(&id).ok_or(INCOMPLETE_ORDER)?,
-                None => 0,
-            };
-            match &latest {
-                Some((previous, _)) if *previous == rank => ambiguous = true,
-                Some((previous, _)) if *previous > rank => {}
-                _ => {
-                    latest = Some((rank, id));
-                    ambiguous = false;
-                }
-            }
-        }
-        if ambiguous {
-            return Err("Plan creation order is ambiguous".into());
-        }
-        if latest.as_ref().is_some_and(|(rank, _)| *rank == 0) {
-            return Err("Plan creation order is unknown; specify a plan ID".into());
-        }
-        Ok(latest.map(|(_, id)| id))
-    }
-
-    /// Reset unknown ordering without deleting plan files or choosing a latest plan.
-    /// All existing plans form one unordered cohort; a later save gets a new rank.
-    pub fn reset_order(&self) -> Result<(), String> {
-        let _lock = self.lock_order()?;
-        let order = self.plan_ids()?.into_iter().map(|id| (id, 0)).collect();
-        self.write_order(&order)
-    }
-
     /// Delete one verified plan belonging to the selected repository.
     pub fn delete(&self, repo: &Path, identifier: &str) -> Result<(), String> {
-        let _lock = self.lock_order()?;
         if !self.belongs_to(repo, identifier)? {
             return Err("Plan belongs to another repository".into());
         }
-        if let Some(mut order) = self.order()? {
-            if order.remove(identifier).is_some() {
-                // Publishing the index first makes an interrupted delete fail closed:
-                // the still-present plan will be unindexed until recovery.
-                self.write_order(&order)?;
-            }
-        }
-        fs::remove_file(self.path(identifier)?).map_err(|_| "Could not remove saved plan")?;
-        fs::File::open(&self.directory)
-            .and_then(|d| d.sync_all())
-            .map_err(|_| "Could not sync plan directory".into())
+        fs::remove_file(self.path(identifier)?).map_err(|_| "Could not remove saved plan".into())
     }
 
     pub fn directory(&self) -> &Path {
@@ -352,98 +205,6 @@ mod tests {
         )
         .unwrap();
         assert!(store.load(&id).unwrap_err().contains("does not match"));
-    }
-
-    #[test]
-    fn latest_selects_newest_plan_for_repository_and_refuses_tampering() {
-        let root = tempfile::tempdir().unwrap();
-        let repo = root.path().join("repo");
-        fs::create_dir(&repo).unwrap();
-        let store = PlanStore::at(root.path().join("plans"));
-        assert!(store.latest(&repo).unwrap().is_none());
-        let mut original = plan();
-        original.repository = repo.canonicalize().unwrap().to_str().unwrap().into();
-        let first = store.save(&original).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        original.scanner = "both".into();
-        let second = store.save(&original).unwrap();
-        assert_ne!(first, second);
-        assert_eq!(store.latest(&repo).unwrap(), Some(second.clone()));
-        let first_file = fs::OpenOptions::new()
-            .write(true)
-            .open(store.path(&first).unwrap())
-            .unwrap();
-        first_file
-            .set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::now()))
-            .unwrap();
-        assert_eq!(store.latest(&repo).unwrap(), Some(second.clone()));
-        let mut unindexed = original.clone();
-        unindexed.investigation_revision += 1;
-        let missing_id = unindexed.identifier().unwrap();
-        fs::write(
-            store.path(&missing_id).unwrap(),
-            serde_json::to_vec(&unindexed).unwrap(),
-        )
-        .unwrap();
-        assert!(store.latest(&repo).is_err());
-        fs::remove_file(store.path(&missing_id).unwrap()).unwrap();
-        fs::write(store.path(&second).unwrap(), b"corrupt").unwrap();
-        assert!(store.latest(&repo).is_err());
-    }
-
-    #[test]
-    fn latest_refuses_missing_indexed_plan_but_allows_intentional_delete() {
-        let root = tempfile::tempdir().unwrap();
-        let repo = root.path().join("repo");
-        fs::create_dir(&repo).unwrap();
-        let store = PlanStore::at(root.path().join("plans"));
-        let mut first = plan();
-        first.repository = repo.canonicalize().unwrap().to_str().unwrap().into();
-        let older = store.save(&first).unwrap();
-        first.scanner = "both".into();
-        let newer = store.save(&first).unwrap();
-        let bytes = fs::read(store.path(&newer).unwrap()).unwrap();
-        fs::remove_file(store.path(&newer).unwrap()).unwrap();
-        assert!(
-            store.latest(&repo).is_err(),
-            "must not fall back after an unexpected loss"
-        );
-        fs::write(store.path(&newer).unwrap(), bytes).unwrap();
-        store.delete(&repo, &newer).unwrap();
-        assert_eq!(store.latest(&repo).unwrap(), Some(older));
-    }
-
-    #[test]
-    fn explicit_order_recovery_preserves_plans_without_guessing_their_order() {
-        let root = tempfile::tempdir().unwrap();
-        let repo = root.path().join("repo");
-        fs::create_dir(&repo).unwrap();
-        let store = PlanStore::at(root.path().join("plans"));
-        let mut p = plan();
-        p.repository = repo.canonicalize().unwrap().to_str().unwrap().into();
-        let first = store.save(&p).unwrap();
-        p.scanner = "both".into();
-        let second = store.save(&p).unwrap();
-        p.scanner = "trufflehog".into();
-        let lost = store.save(&p).unwrap();
-        fs::remove_file(store.path(&lost).unwrap()).unwrap();
-        assert!(store.latest(&repo).is_err());
-        store.reset_order().unwrap();
-        assert!(
-            store.latest(&repo).is_err(),
-            "old order must remain unknown"
-        );
-        assert_eq!(store.list(&repo).unwrap().len(), 2);
-        assert!(store.load(&first).is_ok());
-        assert!(store.load(&second).is_ok());
-        store.delete(&repo, &second).unwrap();
-        assert!(
-            store.latest(&repo).is_err(),
-            "even one recovered plan has unknown order"
-        );
-        p.scanner = "new-scanner".into();
-        let newly_created = store.save(&p).unwrap();
-        assert_eq!(store.latest(&repo).unwrap(), Some(newly_created));
     }
 
     #[test]

@@ -30,6 +30,8 @@ fn plan_picker_requires_terminal_and_cancels_without_saving() {
         "fixture",
     ]);
     git(&["branch", "another"]);
+    git(&["branch", "gitbutler/workspace"]);
+    git(&["branch", "gitbutler/integration"]);
     git(&[
         "-c",
         "user.name=Test",
@@ -65,6 +67,14 @@ fn plan_picker_requires_terminal_and_cancels_without_saving() {
     assert!(invoke(&["propose", id, "--decision", "redact", "--json"])
         .status
         .success());
+    for branch in [
+        "refs/heads/gitbutler/workspace",
+        "refs/heads/gitbutler/integration",
+    ] {
+        let refused = invoke(&["plan", "create", "--ref", branch, "--json"]);
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("GitButler"));
+    }
     let nonterminal = invoke(&["plan", "create", "--json"]);
     assert!(!nonterminal.status.success());
     assert!(String::from_utf8_lossy(&nonterminal.stderr).contains("--ref"));
@@ -81,7 +91,8 @@ while time.monotonic() < deadline:
             if sys.argv[1] == 'change':
                 branch = subprocess.check_output(['git', 'symbolic-ref', 'HEAD']).decode().strip()
                 subprocess.check_call(['git', 'update-ref', branch, 'refs/heads/another'])
-            os.write(fd, b'\x03' if sys.argv[1] == 'cancel' else b'\r'); sent = True
+            keys = b'\x03' if sys.argv[1] == 'cancel' else (b'\r\x03' if sys.argv[1] == 'workspace' else b'\r')
+            os.write(fd, keys); sent = True
     done, status = os.waitpid(pid, os.WNOHANG)
     if done:
         sys.stdout.buffer.write(out); sys.exit(os.waitstatus_to_exitcode(status))
@@ -110,10 +121,27 @@ os.kill(pid, 9); os.waitpid(pid, 0); sys.exit(91)
     assert_ne!(output.status.code(), Some(91), "{text}");
     assert!(text.contains("Select local branches"), "{text}");
     assert!(text.contains("another"), "{text}");
+    assert!(!text.contains("gitbutler/workspace"), "{text}");
+    assert!(!text.contains("gitbutler/integration"), "{text}");
     let plans = invoke(&["plan", "list", "--json"]);
     assert!(plans.status.success());
     let result: serde_json::Value = serde_json::from_slice(&plans.stdout).unwrap();
     assert_eq!(result["plans"].as_array().unwrap().len(), 0);
+    let branch = Command::new("git")
+        .current_dir(&repo)
+        .args(["symbolic-ref", "HEAD"])
+        .output()
+        .unwrap();
+    let branch = String::from_utf8(branch.stdout).unwrap();
+    git(&["symbolic-ref", "HEAD", "refs/heads/gitbutler/workspace"]);
+    let workspace = run_picker("workspace");
+    assert!(
+        !workspace.status.success(),
+        "{}",
+        String::from_utf8_lossy(&workspace.stdout)
+    );
+    assert_ne!(workspace.status.code(), Some(91));
+    git(&["symbolic-ref", "HEAD", branch.trim()]);
     let original = Command::new("git")
         .current_dir(&repo)
         .args(["rev-parse", "HEAD"])

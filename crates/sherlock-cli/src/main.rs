@@ -13,8 +13,6 @@ use std::{
 mod apply_cli;
 #[path = "sherlock_cli/args.rs"]
 mod args;
-#[path = "sherlock_cli/history.rs"]
-mod history;
 #[path = "sherlock_cli/plan_store.rs"]
 mod plan_store;
 #[path = "sherlock_cli/planning.rs"]
@@ -228,6 +226,8 @@ fn main() -> ExitCode {
                 clap::error::ErrorKind::MissingRequiredArgument
                     if raw.get(1).is_some_and(|arg| arg == "plan") && raw.get(2).is_some_and(|arg| arg == "create") =>
                     "Select at least one full branch ref with --ref.",
+                clap::error::ErrorKind::MissingRequiredArgument if is_apply =>
+                    "Apply requires PLAN_ID. Run plan list to see saved plans.",
                 clap::error::ErrorKind::MissingRequiredArgument | clap::error::ErrorKind::MissingSubcommand =>
                     "A required argument or command is missing. Run the command with --help for usage.",
                 clap::error::ErrorKind::ArgumentConflict =>
@@ -277,7 +277,6 @@ fn main() -> ExitCode {
     }
     let result = (|| -> Result<String, String> {
         let opts = match command {
-            args::Command::History(opts) => return history::run(opts),
             args::Command::Plan(opts) => return planning::run(opts.command),
             args::Command::Skill(opts) => {
                 return match opts.command {

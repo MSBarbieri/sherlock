@@ -14,7 +14,7 @@ use std::{
 };
 
 struct Options {
-    id: Option<String>,
+    id: String,
     repo: Option<PathBuf>,
     scanner_binary: Option<PathBuf>,
     trufflehog_binary: Option<PathBuf>,
@@ -140,42 +140,25 @@ pub fn run(args: super::args::ApplyArgs) -> Result<ExitCode, String> {
         yes: args.yes,
         acknowledge_conflicts: args.acknowledge_conflicts,
     };
-    let resolved_id = match opts.id.as_deref() {
-        Some(prefix) => {
-            let repo = if let Some(binary) = opts.git_binary.as_deref() {
-                let private =
-                    tempfile::tempdir().map_err(|_| "Could not initialize trusted Git.")?;
-                let git = sherlock_git::GitContext::new(binary, private.path())
-                    .map_err(|_| "Could not initialize trusted Git.")?;
-                sherlock_git::discover_repository_using(
-                    opts.repo.as_deref().unwrap_or(std::path::Path::new(".")),
-                    &git,
-                )
-                .map_err(|_| "Could not find the selected Git repository.")?
-            } else {
-                super::repository(opts.repo.as_deref())?
-            };
-            super::plan_store::resolve_id_for_repo(prefix, &repo)?
-        }
-        None => {
-            let repo = if let Some(binary) = opts.git_binary.as_deref() {
-                let private =
-                    tempfile::tempdir().map_err(|_| "Could not initialize trusted Git.")?;
-                let git = sherlock_git::GitContext::new(binary, private.path())
-                    .map_err(|_| "Could not initialize trusted Git.")?;
-                sherlock_git::discover_repository_using(
-                    opts.repo.as_deref().unwrap_or(std::path::Path::new(".")),
-                    &git,
-                )
-                .map_err(|_| "Could not find the selected Git repository.")?
-            } else {
-                super::repository(opts.repo.as_deref())?
-            };
-            PlanStore::standard()?
-                .latest(&repo)?
-                .ok_or("No saved plans for this repository.")?
-        }
+    let repo = if let Some(binary) = opts.git_binary.as_deref() {
+        let scanner = opts.scanner_binary.as_deref().ok_or(
+            "--scanner-binary requires the same trusted direct scanner executable used to create the plan.",
+        )?;
+        // Validate and snapshot both executables before running any Git command.
+        let pinned = sherlock_scan::PinnedGitleaks::from_binaries(scanner, binary)
+            .map_err(|_| "Could not pin the selected trusted direct scanner and Git binaries.")?;
+        let git =
+            sherlock_git::GitContext::new(pinned.git_executable(), pinned.private_directory())
+                .map_err(|_| "Could not initialize trusted Git.")?;
+        sherlock_git::discover_repository_using(
+            opts.repo.as_deref().unwrap_or(std::path::Path::new(".")),
+            &git,
+        )
+        .map_err(|_| "Could not find the selected Git repository.")?
+    } else {
+        super::repository(opts.repo.as_deref())?
     };
+    let resolved_id = super::plan_store::resolve_id_for_repo(&opts.id, &repo)?;
     let id = resolved_id.as_str();
     let plan = PlanStore::standard()
         .and_then(|store| store.load(id))
@@ -272,9 +255,6 @@ pub fn run(args: super::args::ApplyArgs) -> Result<ExitCode, String> {
     let acknowledged = confirm(&opts, &plan, id, &identified)?;
     // Keep proposals and accepted reviews stable from final rescan through mutation.
     // Locks are acquired in a consistent order: investigation, then reviews.
-    let history = super::history::History::for_repo_using(&repo, &git)?;
-    let mut operation = None;
-    let mut history_failed = false;
     let result = store.with_locked_snapshot(|current, identify, fingerprint, invalidate| {
         if current != &state {
             return Err("Investigation changed; create a new plan.".into());
@@ -330,17 +310,10 @@ pub fn run(args: super::args::ApplyArgs) -> Result<ExitCode, String> {
         {
             return Err("Plan metadata contains a detected value; plan was not applied.".into());
         }
-        let record = history.start(id, &known_values)?;
-        operation = Some(record);
         if invalidate().is_err() {
-            if let Some(record) = &mut operation {
-                record["outcome"] = "failed".into();
-                record["progress"] = "plan invalidation failed".into();
-                history.update(record)?;
-            }
             return Err("Could not invalidate the plan before applying it.".into());
         }
-        Ok(apply::apply_with_checkpoints(
+        Ok(apply::apply(
             ApplyInput {
                 repo: &repo,
                 plan: &plan,
@@ -355,36 +328,13 @@ pub fn run(args: super::args::ApplyArgs) -> Result<ExitCode, String> {
                 conflicts_acknowledged: acknowledged,
             },
             |event| {
-                if let Some(record) = &mut operation {
-                    record["progress"] =
-                        serde_json::to_value(&event).unwrap_or(serde_json::Value::Null);
-                    if history.update(record).is_err() {
-                        history_failed = true;
-                    }
-                }
                 progress(event, opts.json);
-                if history_failed {
-                    Err("Could not persist operation progress.".into())
-                } else {
-                    Ok(())
-                }
             },
         ))
     })?;
     let result = match result {
         Ok(result) => result,
         Err(error) => {
-            if let Some(record) = &mut operation {
-                record["outcome"] = match &error {
-                    apply::ApplyFailure::BeforePublication { .. } => "failed".into(),
-                    apply::ApplyFailure::PublicationUnknown { .. } => "incomplete".into(),
-                };
-                record["failure"] = serde_json::to_value(&error)
-                    .map_err(|_| "Could not encode operation outcome.")?;
-                if history.update(record).is_err() {
-                    return Err("Apply failed and its operation outcome could not be saved; inspect history and output refs before retrying.".into());
-                }
-            }
             if opts.json {
                 eprintln!(
                     "{}",
@@ -406,44 +356,10 @@ pub fn run(args: super::args::ApplyArgs) -> Result<ExitCode, String> {
             return Ok(ExitCode::FAILURE);
         }
     };
-    let mappings_available =
-        result.branches.len() == result.source_refs.len()
-            && result.source_refs.len() == plan.refs.len()
-            && result.source_refs.iter().all(|source| {
-                !source.name.contains("[MASKED]") && !source.tip.contains("[MASKED]")
-            })
-            && result.branches.iter().all(|branch| {
-                !branch.name.contains("[MASKED]") && !branch.tip.contains("[MASKED]")
-            });
-    if let Some(record) = &mut operation {
-        let success = mappings_available
-            && result.selected_value_checks_passed
-            && result.review_decisions_saved
-            && result.operation_record_saved
-            && !history_failed;
-        record["outcome"] = if success { "succeeded" } else { "failed" }.into();
-        record["plan_id"] = result.plan_id.clone().into();
-        record["verification"] =
-            serde_json::to_value(&result).map_err(|_| "Could not encode verification outcome.")?;
-        record["sources"] = serde_json::to_value(&result.source_refs)
-            .map_err(|_| "Could not encode source refs.")?;
-        record["mapping_status"] = if mappings_available {
-            "available"
-        } else {
-            "unavailable"
-        }
-        .into();
-        if mappings_available {
-            record["mappings"] = serde_json::Value::Array(result.source_refs.iter().zip(&result.branches).map(|(source, output)| serde_json::json!({"source":source, "output":{"name": output.name, "tip": output.tip}})).collect());
-        }
-        if history.update(record).is_err() || history_failed {
-            return Err("Apply completed, but its operation history could not be saved reliably; inspect the output branches before retrying.".into());
-        }
-    }
     if opts.json {
         println!(
             "{}",
-            serde_json::json!({"schema_version":1,"type":"result","result":result,"mapping_status":if mappings_available { "available" } else { "unavailable" }})
+            serde_json::json!({"schema_version":1,"type":"result","result":result})
         );
     } else {
         let all = PlanStore::standard()
@@ -465,13 +381,9 @@ pub fn run(args: super::args::ApplyArgs) -> Result<ExitCode, String> {
             result.operation_record_saved
         );
         println!("Checks cover selected values and stated history only. Original refs remain sensitive; rotate credentials separately.");
-        if !mappings_available {
-            eprintln!("Operation mappings are unavailable because ref metadata was masked; this operation cannot be used for replacement.");
-        }
     }
     Ok(
-        if mappings_available
-            && result.selected_value_checks_passed
+        if result.selected_value_checks_passed
             && result.review_decisions_saved
             && result.operation_record_saved
         {

@@ -9,12 +9,38 @@ fn invoke(args: &[&str]) -> Output {
 }
 
 #[test]
+#[cfg(unix)]
+fn apply_rejects_a_git_script_without_executing_it() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("executed");
+    let script = temp.path().join("fake-git");
+    fs::write(
+        &script,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sherlock-cli"))
+        .args([
+            "apply",
+            "0000",
+            "--scanner-binary",
+            env!("CARGO_BIN_EXE_sherlock-cli"),
+            "--git-binary",
+        ])
+        .arg(&script)
+        .current_dir(temp.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!marker.exists(), "untrusted Git script was executed");
+}
+
+#[test]
 fn command_help_is_available_for_every_existing_entry_point() {
     let cases: &[(&[&str], &[&str])] = &[
-        (
-            &["--help"],
-            &["scan", "propose", "plan", "apply", "history", "skill"],
-        ),
+        (&["--help"], &["scan", "propose", "plan", "apply", "skill"]),
         (
             &["scan", "--help"],
             &[
@@ -48,10 +74,6 @@ fn command_help_is_available_for_every_existing_entry_point() {
         (
             &["plan", "delete", "--help"],
             &["PLAN_ID", "--repo", "--json"],
-        ),
-        (
-            &["history", "--help"],
-            &["OPERATION_ID", "--repo", "--json"],
         ),
         (
             &["apply", "--help"],
@@ -98,7 +120,6 @@ fn command_help_includes_an_example() {
         vec!["plan", "list", "--help"],
         vec!["plan", "delete", "--help"],
         vec!["apply", "--help"],
-        vec!["history", "--help"],
         vec!["skill", "--help"],
         vec!["skill", "reference", "--help"],
         vec!["skill", "install", "--help"],
@@ -153,7 +174,6 @@ fn invalid_arguments_have_secret_safe_versioned_json_errors() {
         vec!["plan", "show", marker, "--json"],
         vec!["plan", "list", marker, "--json"],
         vec!["plan", "delete", marker, "--json", "--bogus"],
-        vec!["history", marker, "--json", "--bogus"],
         vec!["apply", marker, "--json", "--bogus"],
     ];
     for args in &cases {
@@ -252,27 +272,6 @@ fn parser_errors_explain_invalid_scanners_and_missing_repo_values_safely() {
 
 #[test]
 fn repeated_boolean_flags_keep_their_original_idempotent_behavior() {
-    let repo = tempfile::tempdir().unwrap();
-    let init = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(repo.path())
-        .status()
-        .unwrap();
-    assert!(init.success());
-    let output = Command::new(env!("CARGO_BIN_EXE_sherlock-cli"))
-        .current_dir(repo.path())
-        .args(["history", "--json", "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let history: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(history["schema_version"], 1);
-    assert_eq!(history["operations"].as_array().unwrap().len(), 0);
-
     // Missing/invalid scanner input must be the failure, not duplicate boolean flags.
     let output = invoke(&[
         "scan",
@@ -290,30 +289,20 @@ fn repeated_boolean_flags_keep_their_original_idempotent_behavior() {
 }
 
 #[test]
-fn repeated_repo_uses_last_value_on_commands_that_previously_allowed_it() {
-    let repo = tempfile::tempdir().unwrap();
-    let init = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(repo.path())
-        .status()
-        .unwrap();
-    assert!(init.success());
-    let repo = repo.path().to_str().unwrap();
-    let output = invoke(&[
-        "history",
-        "--repo",
-        "/path/that/does/not/exist",
-        "--repo",
-        repo,
-        "--json",
-    ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let history: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(history["operations"].as_array().unwrap().len(), 0);
+fn apply_requires_an_explicit_plan_id() {
+    let output = invoke(&["apply", "--json"]);
+    assert!(!output.status.success());
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert!(error["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("PLAN_ID"));
+    let help = invoke(&["--help"]);
+    assert!(!String::from_utf8_lossy(&help.stdout).contains("history  "));
+    let removed = invoke(&["history", "--json"]);
+    assert!(!removed.status.success());
+    let reset = invoke(&["plan", "reset-order", "--json"]);
+    assert!(!reset.status.success());
 }
 
 #[test]

@@ -31,9 +31,6 @@ pub enum Command {
         after_help = "Example: sherlock-cli apply PLAN_ID --scanner-binary /path/to/gitleaks --git-binary /path/to/git"
     )]
     Apply(ApplyArgs),
-    /// List or inspect recorded operations.
-    #[command(after_help = "Example: sherlock-cli history OPERATION_ID")]
-    History(HistoryArgs),
     /// Show, inspect, or install the bundled agent skill.
     #[command(after_help = "Example: sherlock-cli skill reference planning")]
     Skill(SkillArgs),
@@ -172,20 +169,6 @@ pub enum PlanCommand {
     /// Delete a saved local plan.
     #[command(after_help = "Example: sherlock-cli plan delete PLAN_ID")]
     Delete(PlanDeleteArgs),
-    /// Reset ordering for all saved plans after reviewing the loss of ordering information.
-    #[command(
-        after_help = "This affects plans for every repository. Existing plans are kept, but their creation order becomes unknown. Example: sherlock-cli plan reset-order --acknowledge-order-loss"
-    )]
-    ResetOrder(PlanResetOrderArgs),
-}
-#[derive(Args, Debug)]
-pub struct PlanResetOrderArgs {
-    /// Confirm that ordering of all existing plans will be lost.
-    #[arg(long, required = true)]
-    pub acknowledge_order_loss: bool,
-    /// Output versioned JSON.
-    #[arg(long)]
-    pub json: bool,
 }
 #[derive(Args, Debug)]
 pub struct PlanCreateArgs {
@@ -224,9 +207,9 @@ pub struct PlanDeleteArgs {
 }
 #[derive(Args, Debug)]
 pub struct ApplyArgs {
-    /// Plan ID or unique prefix; defaults to the latest plan.
+    /// Plan ID or unique prefix.
     #[arg(value_name = "PLAN_ID")]
-    pub id: Option<String>,
+    pub id: String,
     #[command(flatten)]
     pub common: ApplyCommonArgs,
     #[command(flatten)]
@@ -237,14 +220,6 @@ pub struct ApplyArgs {
     /// Acknowledge conflicting review decisions when using --yes.
     #[arg(long, overrides_with = "acknowledge_conflicts")]
     pub acknowledge_conflicts: bool,
-}
-#[derive(Args, Debug)]
-pub struct HistoryArgs {
-    /// Operation ID or unique prefix.
-    #[arg(value_name = "OPERATION_ID")]
-    pub id: Option<String>,
-    #[command(flatten)]
-    pub common: CommonArgs,
 }
 #[derive(Args, Debug)]
 pub struct SkillArgs {

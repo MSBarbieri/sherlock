@@ -168,9 +168,9 @@ pub fn apply(
     })
 }
 
-/// The two checkpoints before publication are fallible so a caller can stop
-/// safely if its durable operation journal cannot be updated. Once publication
-/// begins, reporting failures cannot undo refs and the result is still returned.
+/// The two checkpoints before publication are fallible, allowing a caller to
+/// stop safely. Once publication begins, reporting failures cannot undo refs
+/// and the result is still returned.
 pub fn apply_with_checkpoints(
     input: ApplyInput<'_>,
     mut progress: impl FnMut(Progress) -> Result<(), String>,
