@@ -5,6 +5,8 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
+cliclack = "0.5.7"
+clap = { version = "4", features = ["derive"] }
 sherlock-domain = { path = "../sherlock-domain" }
 sherlock-git = { path = "../sherlock-git" }
 sherlock-scan = { path = "../sherlock-scan" }
@@ -12,6 +14,6 @@ sherlock-reviews = { path = "../sherlock-reviews" }
 sherlock-investigation = { path = "../sherlock-investigation" }
 sherlock-plan = { path = "../sherlock-plan" }
 serde_json = "1"
-
-[dev-dependencies]
+sha2 = "0.10"
 tempfile = "3"
+

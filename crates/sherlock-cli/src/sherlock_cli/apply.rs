@@ -13,9 +13,8 @@ use std::{
     process::ExitCode,
 };
 
-#[derive(Default)]
 struct Options {
-    id: Option<String>,
+    id: String,
     repo: Option<PathBuf>,
     scanner_binary: Option<PathBuf>,
     trufflehog_binary: Option<PathBuf>,
@@ -23,65 +22,6 @@ struct Options {
     json: bool,
     yes: bool,
     acknowledge_conflicts: bool,
-}
-
-fn parse(args: &[String]) -> Result<Options, String> {
-    let mut opts = Options::default();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--json" => opts.json = true,
-            "--yes" => opts.yes = true,
-            "--acknowledge-conflicts" => opts.acknowledge_conflicts = true,
-            "--repo" => {
-                i += 1;
-                if opts.repo.is_some() {
-                    return Err("Repository specified more than once.".into());
-                }
-                opts.repo = Some(PathBuf::from(args.get(i).ok_or("--repo requires a path.")?));
-            }
-            "--scanner-binary" => {
-                i += 1;
-                if opts.scanner_binary.is_some() {
-                    return Err("Scanner binary specified more than once.".into());
-                }
-                opts.scanner_binary = Some(PathBuf::from(
-                    args.get(i).ok_or("--scanner-binary requires a path.")?,
-                ));
-            }
-            "--trufflehog-binary" => {
-                i += 1;
-                if opts.trufflehog_binary.is_some() {
-                    return Err("TruffleHog binary specified more than once.".into());
-                }
-                opts.trufflehog_binary = Some(PathBuf::from(
-                    args.get(i).ok_or("--trufflehog-binary requires a path.")?,
-                ));
-            }
-            "--git-binary" => {
-                i += 1;
-                if opts.git_binary.is_some() {
-                    return Err("Git binary specified more than once.".into());
-                }
-                opts.git_binary = Some(PathBuf::from(
-                    args.get(i).ok_or("--git-binary requires a path.")?,
-                ));
-            }
-            value if value.starts_with('-') => return Err("Unknown apply option.".into()),
-            value if opts.id.is_none() => opts.id = Some(value.to_owned()),
-            _ => {
-                return Err(
-                    "Use apply PLAN_ID [--repo PATH] [--yes] [--acknowledge-conflicts] [--json]."
-                        .into(),
-                )
-            }
-        }
-        i += 1;
-    }
-    if opts.id.is_none() {
-        return Err("A plan ID is required.".into());
-    }
-    Ok(opts)
 }
 
 fn progress(event: Progress, json: bool) {
@@ -132,10 +72,14 @@ fn confirm(
         );
     } else {
         eprintln!("{}", planning::display(plan, id, false));
+        let finding_ids: Vec<&str> = details
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
         for item in &details {
             eprintln!(
                 "{} · {} · {} · {}:{} · commit {} · accepted {} · proposed {}{}",
-                item["id"].as_str().unwrap_or(""),
+                super::short_id(item["id"].as_str().unwrap_or(""), &finding_ids),
                 item["scanner"].as_str().unwrap_or(""),
                 item["rule"].as_str().unwrap_or(""),
                 item["path"].as_str().unwrap_or(""),
@@ -162,23 +106,60 @@ fn confirm(
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return Err("Confirmation requires a terminal; after approval, use --yes for non-interactive execution.".into());
     }
-    eprint!("Apply this plan and acknowledge any listed conflicts? [y/N] ");
-    io::stderr()
-        .flush()
-        .map_err(|_| "Could not display confirmation.")?;
-    let mut answer = String::new();
-    io::stdin()
-        .read_line(&mut answer)
-        .map_err(|_| "Could not read confirmation.")?;
-    if !matches!(answer.trim(), "y" | "Y" | "yes" | "YES") {
+    let approved = if opts.json {
+        // Keep the existing JSON-mode interaction and its approval semantics.
+        eprint!("Apply this plan and acknowledge any listed conflicts? [y/N] ");
+        io::stderr()
+            .flush()
+            .map_err(|_| "Could not display confirmation.")?;
+        let mut answer = String::new();
+        io::stdin()
+            .read_line(&mut answer)
+            .map_err(|_| "Could not read confirmation.")?;
+        matches!(answer.trim(), "y" | "Y" | "yes" | "YES")
+    } else {
+        cliclack::confirm("Apply this plan and acknowledge any listed conflicts?")
+            .initial_value(false)
+            .interact()
+            .map_err(|_| "Apply cancelled.")?
+    };
+    if !approved {
         return Err("Apply cancelled.".into());
     }
     Ok(true)
 }
 
-pub fn run(args: &[String]) -> Result<ExitCode, String> {
-    let opts = parse(args)?;
-    let id = opts.id.as_deref().ok_or("A plan ID is required.")?;
+pub fn run(args: super::args::ApplyArgs) -> Result<ExitCode, String> {
+    let opts = Options {
+        id: args.id,
+        repo: args.common.repo,
+        json: args.common.json,
+        scanner_binary: args.binaries.scanner_binary,
+        trufflehog_binary: args.binaries.trufflehog_binary,
+        git_binary: args.binaries.git_binary,
+        yes: args.yes,
+        acknowledge_conflicts: args.acknowledge_conflicts,
+    };
+    let repo = if let Some(binary) = opts.git_binary.as_deref() {
+        let scanner = opts.scanner_binary.as_deref().ok_or(
+            "--scanner-binary requires the same trusted direct scanner executable used to create the plan.",
+        )?;
+        // Validate and snapshot both executables before running any Git command.
+        let pinned = sherlock_scan::PinnedGitleaks::from_binaries(scanner, binary)
+            .map_err(|_| "Could not pin the selected trusted direct scanner and Git binaries.")?;
+        let git =
+            sherlock_git::GitContext::new(pinned.git_executable(), pinned.private_directory())
+                .map_err(|_| "Could not initialize trusted Git.")?;
+        sherlock_git::discover_repository_using(
+            opts.repo.as_deref().unwrap_or(std::path::Path::new(".")),
+            &git,
+        )
+        .map_err(|_| "Could not find the selected Git repository.")?
+    } else {
+        super::repository(opts.repo.as_deref())?
+    };
+    let resolved_id = super::plan_store::resolve_id_for_repo(&opts.id, &repo)?;
+    let id = resolved_id.as_str();
     let plan = PlanStore::standard()
         .and_then(|store| store.load(id))
         .map_err(|_| "Could not load or validate plan.")?;
@@ -252,15 +233,13 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
         })
         .collect::<Result<_, _>>()
         .map_err(|_| "Could not fingerprint scanner evidence.")?;
-    // A changed repository may introduce values appearing in previously safe plan metadata.
-    if identified.values().any(|f| {
-        !f.secret.is_empty()
-            && (id.contains(&f.secret)
-                || plan
-                    .refs
-                    .iter()
-                    .any(|r| r.name.contains(&f.secret) || r.tip.contains(&f.secret)))
-    }) {
+    // A changed repository may introduce values in any serialized plan metadata.
+    let serialized_plan = serde_json::to_string(&plan).map_err(|_| "Could not encode plan.")?;
+    if identified
+        .values()
+        .filter(|f| !f.secret.is_empty())
+        .any(|f| id.contains(&f.secret) || serialized_plan.contains(&f.secret))
+    {
         return Err("Plan metadata contains a detected value; plan was not applied.".into());
     }
     plan.validate_using_git(
@@ -320,7 +299,20 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
         .map_err(|_| "Plan is stale or a finding is unavailable; create a new plan.")?;
         // Consume the approved snapshot durably before starting any rewrite. If
         // publication is interrupted, the old plan cannot be reused silently.
-        invalidate().map_err(|_| "Could not invalidate the plan before applying it.")?;
+        let known_values: Vec<&str> = current_findings
+            .values()
+            .map(|f| f.secret.as_str())
+            .filter(|v| !v.is_empty())
+            .collect();
+        if known_values
+            .iter()
+            .any(|value| id.contains(value) || serialized_plan.contains(value))
+        {
+            return Err("Plan metadata contains a detected value; plan was not applied.".into());
+        }
+        if invalidate().is_err() {
+            return Err("Could not invalidate the plan before applying it.".into());
+        }
         Ok(apply::apply(
             ApplyInput {
                 repo: &repo,
@@ -335,7 +327,9 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
                 reviews: &transaction,
                 conflicts_acknowledged: acknowledged,
             },
-            |event| progress(event, opts.json),
+            |event| {
+                progress(event, opts.json);
+            },
         ))
     })?;
     let result = match result {
@@ -368,7 +362,11 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
             serde_json::json!({"schema_version":1,"type":"result","result":result})
         );
     } else {
-        println!("Plan {}", result.plan_id);
+        let all = PlanStore::standard()
+            .and_then(|store| store.list(&repo))
+            .unwrap_or_default();
+        let ids: Vec<&str> = all.iter().map(String::as_str).collect();
+        println!("Plan {}", super::short_id(&result.plan_id, &ids));
         for branch in &result.branches {
             println!("{} @ {}: exact-value check {:?}; scanner selected-value check {:?}; scanner findings: {}", branch.name, branch.tip, branch.exact_value_check, branch.scanner_exact_value_check, branch.scanner_findings.map(|n| n.to_string()).unwrap_or_else(|| "unavailable".into()));
         }
@@ -394,16 +392,4 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
             ExitCode::FAILURE
         },
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn requires_exactly_one_plan_and_explicit_flags() {
-        assert!(parse(&[]).is_err());
-        assert!(parse(&["id".into(), "other".into()]).is_err());
-        let options = parse(&["id".into(), "--yes".into(), "--json".into()]).unwrap();
-        assert!(options.yes && options.json);
-    }
 }
