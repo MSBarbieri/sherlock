@@ -46,8 +46,19 @@ struct Options {
 }
 
 fn available(program: &str) -> bool {
-    env::split_paths(&env::var_os("PATH").unwrap_or_default())
-        .any(|dir| dir.join(program).is_file())
+    env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|dir| {
+        let path = dir.join(program);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            path.metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            path.is_file()
+        }
+    })
 }
 
 fn scanner_or_default(scanner: Option<Scanner>) -> Result<Scanner, String> {
