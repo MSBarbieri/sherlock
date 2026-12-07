@@ -1,5 +1,7 @@
 # CLI and agent workflow implementation plan
 
+This is the original initiative and remains useful for its outstanding acceptance criteria. The first CLI iteration has shipped; subsequent agreed behavior is tracked separately in [the second-iteration design](cli-second-iteration.md).
+
 ## Goal
 
 Add a human-first CLI alongside the existing desktop application. People and agents can scan a local repository, inspect findings, prepare review proposals, produce a saved redaction plan, and, with human approval, apply it and inspect verification results. The desktop remains a supported interface. Credential rotation and publishing branches remain separate workflows.

@@ -1,6 +1,6 @@
 # Sherlock CLI and agent workflow
 
-Status: agreed direction; not implemented. The desktop remains a first-class interface. The delivery sequence and unresolved engineering details are in [the implementation plan](cli-implementation-plan.md).
+Status: original CLI initiative; the first iteration has shipped, while some acceptance criteria remain open. The desktop remains a first-class interface. The delivery sequence and remaining work are in [the implementation plan](cli-implementation-plan.md). For the agreed next iteration, including automatic scanner discovery, fetching, and separate local branch replacement, see [the second-iteration design](cli-second-iteration.md); it supersedes conflicting future-direction statements below without claiming those features are implemented.
 
 ## Purpose and boundaries
 
@@ -33,7 +33,7 @@ Provide readable terminal output and documented versioned JSON with structured e
 
 Current behavior groups findings with the same nonempty exact detected value while retaining per-finding decisions. If any finding for a value is marked Redact, Sherlock replaces that value throughout each selected output branch's supported history. Consequently, a finding marked False positive or Accepted risk with the same value can still be affected. Highlight this conflict in the plan and require acknowledgement. Better same-secret identity and independent handling are separate technical debt, tracked in [issue #9](https://github.com/MSBarbieri/sherlock/issues/9); do not imply per-finding rewrite isolation.
 
-Create new local redacted branches; do not alter original branches or push. Run exact-value checks over the supported reachable file blobs and rerun the chosen scanners on output branches. Report each check's scope and limitations separately. Scanner coverage is incomplete, and unsupported areas include LFS payloads, submodules, commit/tag messages, encoded variants, and unselected refs. Existing rewrite limitations, including binary content and incomplete repositories, remain relevant; consult the README for the current contract. No complete file-by-file preview is promised.
+Apply creates new local redacted branches without altering original branches or pushing. The separately approved future `replace` operation may update local source branches as described in [the second-iteration design](cli-second-iteration.md); it will not push. Run exact-value checks over the supported reachable file blobs and rerun the chosen scanners on output branches. Report each check's scope and limitations separately. Scanner coverage is incomplete, and unsupported areas include LFS payloads, submodules, commit/tag messages, encoded variants, and unselected refs. Existing rewrite limitations, including binary content and incomplete repositories, remain relevant; consult the README for the current contract. No complete file-by-file preview is promised.
 
 ## Agent integration
 

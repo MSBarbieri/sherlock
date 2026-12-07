@@ -2,6 +2,8 @@
 
 The CLI is under development alongside the desktop application. It supports scanning committed repository history, reviewing masked results, saving proposed decisions, creating and showing local plans, applying approved pinned plans, and displaying or installing its bundled agent skill.
 
+This page describes the current implementation. [The second-iteration design](cli-second-iteration.md) describes agreed future improvements; commands in that design are not yet available unless documented here.
+
 Build and run the CLI from this workspace with `cargo run -p sherlock-cli -- --help`. The desktop remains the default for `cargo run`.
 
 Use `scan` from a repository or pass `--repo PATH`. Sherlock selects the available supported scanners by default; `--scanner gitleaks`, `--scanner trufflehog`, or `--scanner both` chooses explicitly. `--json` produces structured output. Values are masked by default; `--explicit` reveals them in that command's output, including JSON. Terminal output and agent tool results may be recorded, and paths and metadata can be sensitive even when values are masked.
