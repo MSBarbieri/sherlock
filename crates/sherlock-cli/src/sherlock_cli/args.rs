@@ -172,6 +172,20 @@ pub enum PlanCommand {
     /// Delete a saved local plan.
     #[command(after_help = "Example: sherlock-cli plan delete PLAN_ID")]
     Delete(PlanDeleteArgs),
+    /// Reset ordering for all saved plans after reviewing the loss of ordering information.
+    #[command(
+        after_help = "This affects plans for every repository. Existing plans are kept, but their creation order becomes unknown. Example: sherlock-cli plan reset-order --acknowledge-order-loss"
+    )]
+    ResetOrder(PlanResetOrderArgs),
+}
+#[derive(Args, Debug)]
+pub struct PlanResetOrderArgs {
+    /// Confirm that ordering of all existing plans will be lost.
+    #[arg(long, required = true)]
+    pub acknowledge_order_loss: bool,
+    /// Output versioned JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 #[derive(Args, Debug)]
 pub struct PlanCreateArgs {

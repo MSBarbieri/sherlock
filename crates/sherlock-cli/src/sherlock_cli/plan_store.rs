@@ -77,6 +77,21 @@ pub fn run_delete(opts: super::args::PlanDeleteArgs) -> Result<String, String> {
     run("delete", opts.common.repo, opts.common.json, Some(opts.id))
 }
 
+pub fn run_reset_order(opts: super::args::PlanResetOrderArgs) -> Result<String, String> {
+    if !opts.acknowledge_order_loss {
+        return Err("Reset requires --acknowledge-order-loss.".into());
+    }
+    let store = PlanStore::standard().map_err(|_| "Could not open plan storage.")?;
+    store
+        .reset_order()
+        .map_err(|_| "Could not reset plan ordering.")?;
+    if opts.json {
+        Ok(serde_json::json!({"schema_version": 1, "ordering": "unknown", "scope": "all_repositories"}).to_string())
+    } else {
+        Ok("Ordering reset for all repositories. Existing plans were preserved; their order is unknown. Specify a plan ID when applying an existing plan.".into())
+    }
+}
+
 fn run(
     command: &str,
     repo: Option<std::path::PathBuf>,

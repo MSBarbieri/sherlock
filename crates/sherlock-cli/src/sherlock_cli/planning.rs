@@ -16,6 +16,7 @@ pub fn run(command: super::args::PlanCommand) -> Result<String, String> {
         PlanCommand::Show(opts) => show(opts),
         PlanCommand::List(opts) => super::plan_store::run_list(opts),
         PlanCommand::Delete(opts) => super::plan_store::run_delete(opts),
+        PlanCommand::ResetOrder(opts) => super::plan_store::run_reset_order(opts),
     }
 }
 
@@ -403,7 +404,13 @@ fn create(opts: super::args::PlanCreateArgs) -> Result<String, String> {
     )?;
     let id = PlanStore::standard()
         .and_then(|s| s.save(&draft))
-        .map_err(|_| "Could not save plan.")?;
+        .map_err(|error| {
+            if error.starts_with("Plan ordering is inconsistent.") {
+                error
+            } else {
+                "Could not save plan.".to_owned()
+            }
+        })?;
     Ok(display(&draft, &id, json))
 }
 

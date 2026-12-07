@@ -24,6 +24,8 @@ Local apply records are kept under the repository's Git directory in `sherlock/a
 
 Use `plan list` to list plan identifiers for the current repository, and `plan delete PLAN_ID` to remove a saved plan explicitly. Both accept `--repo PATH` and `--json`. Listing includes older plan formats so they can be cleaned up; invalid or tampered plan files cause an error rather than being silently skipped. Deleting a plan does not remove accepted reviews or investigation proposals.
 
+If the plan ordering index is missing or inconsistent, Sherlock refuses to guess the latest plan. Review `plan reset-order --help` before using the explicit recovery command: it preserves plans but discards their recorded order across all repositories. Existing plans then require an explicit ID until a new plan is saved.
+
 Plans bind the complete set of identified findings, keyed scanner-evidence fingerprints, accepted reviews, and, for pinned plans, each selected scanner and Git binary digest and the fixed scanner profile. Previews created by earlier plan formats must be regenerated. Ordinary unpinned plans are review-only.
 
 Use `skill` to print the bundled agent entry point and `skill reference investigation`, `planning`, or `execution` to print a focused reference. `skill install --project` or `skill install --global` installs the complete bundle without overwriting an existing skill. Refer to `--help` for the currently available interface; planned functionality is described in [the design](cli-and-agent-design.md).

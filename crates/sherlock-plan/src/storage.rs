@@ -15,6 +15,8 @@ pub struct PlanStore {
     directory: PathBuf,
 }
 
+const INCOMPLETE_ORDER: &str = "Plan ordering is inconsistent. Review `sherlock-cli plan reset-order --help` for recovery; resetting loses the order of all saved plans.";
+
 fn valid_identifier(id: &str) -> bool {
     id.len() == 64
         && id
@@ -66,7 +68,7 @@ impl PlanStore {
         match fs::read(self.directory.join("order.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map(Some)
-                .map_err(|_| "Invalid plan ordering index".into()),
+                .map_err(|_| INCOMPLETE_ORDER.into()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(_) => Err("Could not read plan ordering index".into()),
         }
@@ -123,7 +125,7 @@ impl PlanStore {
             Some(order) => {
                 let ids = self.plan_ids()?;
                 if ids.len() != order.len() || ids.iter().any(|id| !order.contains_key(id)) {
-                    return Err("Plan ordering index is incomplete".into());
+                    return Err(INCOMPLETE_ORDER.into());
                 }
                 order
             }
@@ -219,18 +221,21 @@ impl PlanStore {
         if let Some(order) = &order {
             let all_ids = self.plan_ids()?;
             if all_ids.len() != order.len() || all_ids.iter().any(|id| !order.contains_key(id)) {
-                return Err("Plan ordering index is incomplete".into());
+                return Err(INCOMPLETE_ORDER.into());
             }
         }
         let ids = self.list(repo)?;
         if ids.is_empty() {
             return Ok(None);
         }
+        if order.is_none() {
+            return Err(INCOMPLETE_ORDER.into());
+        }
         let mut latest: Option<(u64, String)> = None;
         let mut ambiguous = false;
         for id in ids {
             let rank = match &order {
-                Some(order) => *order.get(&id).ok_or("Plan ordering index is incomplete")?,
+                Some(order) => *order.get(&id).ok_or(INCOMPLETE_ORDER)?,
                 None => 0,
             };
             match &latest {
@@ -245,7 +250,18 @@ impl PlanStore {
         if ambiguous {
             return Err("Plan creation order is ambiguous".into());
         }
+        if latest.as_ref().is_some_and(|(rank, _)| *rank == 0) {
+            return Err("Plan creation order is unknown; specify a plan ID".into());
+        }
         Ok(latest.map(|(_, id)| id))
+    }
+
+    /// Reset unknown ordering without deleting plan files or choosing a latest plan.
+    /// All existing plans form one unordered cohort; a later save gets a new rank.
+    pub fn reset_order(&self) -> Result<(), String> {
+        let _lock = self.lock_order()?;
+        let order = self.plan_ids()?.into_iter().map(|id| (id, 0)).collect();
+        self.write_order(&order)
     }
 
     /// Delete one verified plan belonging to the selected repository.
@@ -395,6 +411,39 @@ mod tests {
         fs::write(store.path(&newer).unwrap(), bytes).unwrap();
         store.delete(&repo, &newer).unwrap();
         assert_eq!(store.latest(&repo).unwrap(), Some(older));
+    }
+
+    #[test]
+    fn explicit_order_recovery_preserves_plans_without_guessing_their_order() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let store = PlanStore::at(root.path().join("plans"));
+        let mut p = plan();
+        p.repository = repo.canonicalize().unwrap().to_str().unwrap().into();
+        let first = store.save(&p).unwrap();
+        p.scanner = "both".into();
+        let second = store.save(&p).unwrap();
+        p.scanner = "trufflehog".into();
+        let lost = store.save(&p).unwrap();
+        fs::remove_file(store.path(&lost).unwrap()).unwrap();
+        assert!(store.latest(&repo).is_err());
+        store.reset_order().unwrap();
+        assert!(
+            store.latest(&repo).is_err(),
+            "old order must remain unknown"
+        );
+        assert_eq!(store.list(&repo).unwrap().len(), 2);
+        assert!(store.load(&first).is_ok());
+        assert!(store.load(&second).is_ok());
+        store.delete(&repo, &second).unwrap();
+        assert!(
+            store.latest(&repo).is_err(),
+            "even one recovered plan has unknown order"
+        );
+        p.scanner = "new-scanner".into();
+        let newly_created = store.save(&p).unwrap();
+        assert_eq!(store.latest(&repo).unwrap(), Some(newly_created));
     }
 
     #[test]
