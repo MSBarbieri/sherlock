@@ -35,6 +35,8 @@ pub struct BranchResult {
 pub struct ApplyResult {
     pub plan_id: String,
     pub branches: Vec<BranchResult>,
+    /// Source refs masked against all values discovered during verification.
+    pub source_refs: Vec<RecoveryRef>,
     pub selected_value_checks_passed: bool,
     pub review_decisions_saved: bool,
     /// Git's operation-record write can fail after branch creation.
@@ -160,7 +162,20 @@ pub fn apply(
     input: ApplyInput<'_>,
     mut progress: impl FnMut(Progress),
 ) -> Result<ApplyResult, ApplyFailure> {
-    progress(Progress::Validating);
+    apply_with_checkpoints(input, |event| {
+        progress(event);
+        Ok(())
+    })
+}
+
+/// The two checkpoints before publication are fallible so a caller can stop
+/// safely if its durable operation journal cannot be updated. Once publication
+/// begins, reporting failures cannot undo refs and the result is still returned.
+pub fn apply_with_checkpoints(
+    input: ApplyInput<'_>,
+    mut progress: impl FnMut(Progress) -> Result<(), String>,
+) -> Result<ApplyResult, ApplyFailure> {
+    progress(Progress::Validating)?;
     let id = input.plan.identifier()?;
     if input.expected_plan_id != id {
         return Err("Plan identifier does not match approval".into());
@@ -243,7 +258,7 @@ pub fn apply(
         })
         .collect();
     let selected: Vec<Finding> = findings.into_iter().cloned().collect();
-    progress(Progress::Rewriting);
+    progress(Progress::Rewriting)?;
     // Git errors may include repository-controlled or scanner output; do not emit them.
     let known_before_rewrite: Vec<String> = current
         .values()
@@ -268,7 +283,7 @@ pub fn apply(
                     }
                 }
             })?;
-    progress(Progress::BranchesCreated {
+    let _ = progress(Progress::BranchesCreated {
         count: prepared.refs.len(),
     });
     let mut approved: Vec<Finding> = current
@@ -294,7 +309,7 @@ pub fn apply(
         .map(|f| f.secret.clone())
         .collect();
     for (index, output_ref) in prepared.refs.iter().enumerate() {
-        progress(Progress::VerifyingExact {
+        let _ = progress(Progress::VerifyingExact {
             branch_index: index,
         });
         let exact = sherlock_git::verify_exact_values_using(
@@ -317,7 +332,7 @@ pub fn apply(
             }
             _ => (CheckStatus::Incomplete, 0),
         };
-        progress(Progress::Scanning {
+        let _ = progress(Progress::Scanning {
             branch_index: index,
         });
         let scan = output_ref
@@ -372,12 +387,19 @@ pub fn apply(
             b.exact_value_check == CheckStatus::Passed
                 && b.scanner_exact_value_check == CheckStatus::Passed
         });
-    progress(Progress::Complete {
+    let _ = progress(Progress::Complete {
         selected_value_checks_passed: verified,
     });
     let mut result = ApplyResult {
         plan_id: mask(&id),
         branches,
+        source_refs: refs
+            .iter()
+            .map(|reference| RecoveryRef {
+                name: mask(&reference.name),
+                tip: mask(&reference.tip),
+            })
+            .collect(),
         selected_value_checks_passed: verified,
         review_decisions_saved,
         operation_record_saved: true,

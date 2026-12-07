@@ -13,7 +13,6 @@ use std::{
     process::ExitCode,
 };
 
-#[derive(Default)]
 struct Options {
     id: Option<String>,
     repo: Option<PathBuf>,
@@ -23,65 +22,6 @@ struct Options {
     json: bool,
     yes: bool,
     acknowledge_conflicts: bool,
-}
-
-fn parse(args: &[String]) -> Result<Options, String> {
-    let mut opts = Options::default();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--json" => opts.json = true,
-            "--yes" => opts.yes = true,
-            "--acknowledge-conflicts" => opts.acknowledge_conflicts = true,
-            "--repo" => {
-                i += 1;
-                if opts.repo.is_some() {
-                    return Err("Repository specified more than once.".into());
-                }
-                opts.repo = Some(PathBuf::from(args.get(i).ok_or("--repo requires a path.")?));
-            }
-            "--scanner-binary" => {
-                i += 1;
-                if opts.scanner_binary.is_some() {
-                    return Err("Scanner binary specified more than once.".into());
-                }
-                opts.scanner_binary = Some(PathBuf::from(
-                    args.get(i).ok_or("--scanner-binary requires a path.")?,
-                ));
-            }
-            "--trufflehog-binary" => {
-                i += 1;
-                if opts.trufflehog_binary.is_some() {
-                    return Err("TruffleHog binary specified more than once.".into());
-                }
-                opts.trufflehog_binary = Some(PathBuf::from(
-                    args.get(i).ok_or("--trufflehog-binary requires a path.")?,
-                ));
-            }
-            "--git-binary" => {
-                i += 1;
-                if opts.git_binary.is_some() {
-                    return Err("Git binary specified more than once.".into());
-                }
-                opts.git_binary = Some(PathBuf::from(
-                    args.get(i).ok_or("--git-binary requires a path.")?,
-                ));
-            }
-            value if value.starts_with('-') => return Err("Unknown apply option.".into()),
-            value if opts.id.is_none() => opts.id = Some(value.to_owned()),
-            _ => {
-                return Err(
-                    "Use apply PLAN_ID [--repo PATH] [--yes] [--acknowledge-conflicts] [--json]."
-                        .into(),
-                )
-            }
-        }
-        i += 1;
-    }
-    if opts.id.is_none() {
-        return Err("A plan ID is required.".into());
-    }
-    Ok(opts)
 }
 
 fn progress(event: Progress, json: bool) {
@@ -132,10 +72,14 @@ fn confirm(
         );
     } else {
         eprintln!("{}", planning::display(plan, id, false));
+        let finding_ids: Vec<&str> = details
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
         for item in &details {
             eprintln!(
                 "{} · {} · {} · {}:{} · commit {} · accepted {} · proposed {}{}",
-                item["id"].as_str().unwrap_or(""),
+                super::short_id(item["id"].as_str().unwrap_or(""), &finding_ids),
                 item["scanner"].as_str().unwrap_or(""),
                 item["rule"].as_str().unwrap_or(""),
                 item["path"].as_str().unwrap_or(""),
@@ -162,23 +106,77 @@ fn confirm(
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return Err("Confirmation requires a terminal; after approval, use --yes for non-interactive execution.".into());
     }
-    eprint!("Apply this plan and acknowledge any listed conflicts? [y/N] ");
-    io::stderr()
-        .flush()
-        .map_err(|_| "Could not display confirmation.")?;
-    let mut answer = String::new();
-    io::stdin()
-        .read_line(&mut answer)
-        .map_err(|_| "Could not read confirmation.")?;
-    if !matches!(answer.trim(), "y" | "Y" | "yes" | "YES") {
+    let approved = if opts.json {
+        // Keep the existing JSON-mode interaction and its approval semantics.
+        eprint!("Apply this plan and acknowledge any listed conflicts? [y/N] ");
+        io::stderr()
+            .flush()
+            .map_err(|_| "Could not display confirmation.")?;
+        let mut answer = String::new();
+        io::stdin()
+            .read_line(&mut answer)
+            .map_err(|_| "Could not read confirmation.")?;
+        matches!(answer.trim(), "y" | "Y" | "yes" | "YES")
+    } else {
+        cliclack::confirm("Apply this plan and acknowledge any listed conflicts?")
+            .initial_value(false)
+            .interact()
+            .map_err(|_| "Apply cancelled.")?
+    };
+    if !approved {
         return Err("Apply cancelled.".into());
     }
     Ok(true)
 }
 
-pub fn run(args: &[String]) -> Result<ExitCode, String> {
-    let opts = parse(args)?;
-    let id = opts.id.as_deref().ok_or("A plan ID is required.")?;
+pub fn run(args: super::args::ApplyArgs) -> Result<ExitCode, String> {
+    let opts = Options {
+        id: args.id,
+        repo: args.common.repo,
+        json: args.common.json,
+        scanner_binary: args.binaries.scanner_binary,
+        trufflehog_binary: args.binaries.trufflehog_binary,
+        git_binary: args.binaries.git_binary,
+        yes: args.yes,
+        acknowledge_conflicts: args.acknowledge_conflicts,
+    };
+    let resolved_id = match opts.id.as_deref() {
+        Some(prefix) => {
+            let repo = if let Some(binary) = opts.git_binary.as_deref() {
+                let private =
+                    tempfile::tempdir().map_err(|_| "Could not initialize trusted Git.")?;
+                let git = sherlock_git::GitContext::new(binary, private.path())
+                    .map_err(|_| "Could not initialize trusted Git.")?;
+                sherlock_git::discover_repository_using(
+                    opts.repo.as_deref().unwrap_or(std::path::Path::new(".")),
+                    &git,
+                )
+                .map_err(|_| "Could not find the selected Git repository.")?
+            } else {
+                super::repository(opts.repo.as_deref())?
+            };
+            super::plan_store::resolve_id_for_repo(prefix, &repo)?
+        }
+        None => {
+            let repo = if let Some(binary) = opts.git_binary.as_deref() {
+                let private =
+                    tempfile::tempdir().map_err(|_| "Could not initialize trusted Git.")?;
+                let git = sherlock_git::GitContext::new(binary, private.path())
+                    .map_err(|_| "Could not initialize trusted Git.")?;
+                sherlock_git::discover_repository_using(
+                    opts.repo.as_deref().unwrap_or(std::path::Path::new(".")),
+                    &git,
+                )
+                .map_err(|_| "Could not find the selected Git repository.")?
+            } else {
+                super::repository(opts.repo.as_deref())?
+            };
+            PlanStore::standard()?
+                .latest(&repo)?
+                .ok_or("No saved plans for this repository.")?
+        }
+    };
+    let id = resolved_id.as_str();
     let plan = PlanStore::standard()
         .and_then(|store| store.load(id))
         .map_err(|_| "Could not load or validate plan.")?;
@@ -252,15 +250,13 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
         })
         .collect::<Result<_, _>>()
         .map_err(|_| "Could not fingerprint scanner evidence.")?;
-    // A changed repository may introduce values appearing in previously safe plan metadata.
-    if identified.values().any(|f| {
-        !f.secret.is_empty()
-            && (id.contains(&f.secret)
-                || plan
-                    .refs
-                    .iter()
-                    .any(|r| r.name.contains(&f.secret) || r.tip.contains(&f.secret)))
-    }) {
+    // A changed repository may introduce values in any serialized plan metadata.
+    let serialized_plan = serde_json::to_string(&plan).map_err(|_| "Could not encode plan.")?;
+    if identified
+        .values()
+        .filter(|f| !f.secret.is_empty())
+        .any(|f| id.contains(&f.secret) || serialized_plan.contains(&f.secret))
+    {
         return Err("Plan metadata contains a detected value; plan was not applied.".into());
     }
     plan.validate_using_git(
@@ -276,6 +272,9 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     let acknowledged = confirm(&opts, &plan, id, &identified)?;
     // Keep proposals and accepted reviews stable from final rescan through mutation.
     // Locks are acquired in a consistent order: investigation, then reviews.
+    let history = super::history::History::for_repo_using(&repo, &git)?;
+    let mut operation = None;
+    let mut history_failed = false;
     let result = store.with_locked_snapshot(|current, identify, fingerprint, invalidate| {
         if current != &state {
             return Err("Investigation changed; create a new plan.".into());
@@ -320,8 +319,28 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
         .map_err(|_| "Plan is stale or a finding is unavailable; create a new plan.")?;
         // Consume the approved snapshot durably before starting any rewrite. If
         // publication is interrupted, the old plan cannot be reused silently.
-        invalidate().map_err(|_| "Could not invalidate the plan before applying it.")?;
-        Ok(apply::apply(
+        let known_values: Vec<&str> = current_findings
+            .values()
+            .map(|f| f.secret.as_str())
+            .filter(|v| !v.is_empty())
+            .collect();
+        if known_values
+            .iter()
+            .any(|value| id.contains(value) || serialized_plan.contains(value))
+        {
+            return Err("Plan metadata contains a detected value; plan was not applied.".into());
+        }
+        let record = history.start(id, &known_values)?;
+        operation = Some(record);
+        if invalidate().is_err() {
+            if let Some(record) = &mut operation {
+                record["outcome"] = "failed".into();
+                record["progress"] = "plan invalidation failed".into();
+                history.update(record)?;
+            }
+            return Err("Could not invalidate the plan before applying it.".into());
+        }
+        Ok(apply::apply_with_checkpoints(
             ApplyInput {
                 repo: &repo,
                 plan: &plan,
@@ -335,12 +354,37 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
                 reviews: &transaction,
                 conflicts_acknowledged: acknowledged,
             },
-            |event| progress(event, opts.json),
+            |event| {
+                if let Some(record) = &mut operation {
+                    record["progress"] =
+                        serde_json::to_value(&event).unwrap_or(serde_json::Value::Null);
+                    if history.update(record).is_err() {
+                        history_failed = true;
+                    }
+                }
+                progress(event, opts.json);
+                if history_failed {
+                    Err("Could not persist operation progress.".into())
+                } else {
+                    Ok(())
+                }
+            },
         ))
     })?;
     let result = match result {
         Ok(result) => result,
         Err(error) => {
+            if let Some(record) = &mut operation {
+                record["outcome"] = match &error {
+                    apply::ApplyFailure::BeforePublication { .. } => "failed".into(),
+                    apply::ApplyFailure::PublicationUnknown { .. } => "incomplete".into(),
+                };
+                record["failure"] = serde_json::to_value(&error)
+                    .map_err(|_| "Could not encode operation outcome.")?;
+                if history.update(record).is_err() {
+                    return Err("Apply failed and its operation outcome could not be saved; inspect history and output refs before retrying.".into());
+                }
+            }
             if opts.json {
                 eprintln!(
                     "{}",
@@ -362,13 +406,51 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
             return Ok(ExitCode::FAILURE);
         }
     };
+    let mappings_available =
+        result.branches.len() == result.source_refs.len()
+            && result.source_refs.len() == plan.refs.len()
+            && result.source_refs.iter().all(|source| {
+                !source.name.contains("[MASKED]") && !source.tip.contains("[MASKED]")
+            })
+            && result.branches.iter().all(|branch| {
+                !branch.name.contains("[MASKED]") && !branch.tip.contains("[MASKED]")
+            });
+    if let Some(record) = &mut operation {
+        let success = mappings_available
+            && result.selected_value_checks_passed
+            && result.review_decisions_saved
+            && result.operation_record_saved
+            && !history_failed;
+        record["outcome"] = if success { "succeeded" } else { "failed" }.into();
+        record["plan_id"] = result.plan_id.clone().into();
+        record["verification"] =
+            serde_json::to_value(&result).map_err(|_| "Could not encode verification outcome.")?;
+        record["sources"] = serde_json::to_value(&result.source_refs)
+            .map_err(|_| "Could not encode source refs.")?;
+        record["mapping_status"] = if mappings_available {
+            "available"
+        } else {
+            "unavailable"
+        }
+        .into();
+        if mappings_available {
+            record["mappings"] = serde_json::Value::Array(result.source_refs.iter().zip(&result.branches).map(|(source, output)| serde_json::json!({"source":source, "output":{"name": output.name, "tip": output.tip}})).collect());
+        }
+        if history.update(record).is_err() || history_failed {
+            return Err("Apply completed, but its operation history could not be saved reliably; inspect the output branches before retrying.".into());
+        }
+    }
     if opts.json {
         println!(
             "{}",
-            serde_json::json!({"schema_version":1,"type":"result","result":result})
+            serde_json::json!({"schema_version":1,"type":"result","result":result,"mapping_status":if mappings_available { "available" } else { "unavailable" }})
         );
     } else {
-        println!("Plan {}", result.plan_id);
+        let all = PlanStore::standard()
+            .and_then(|store| store.list(&repo))
+            .unwrap_or_default();
+        let ids: Vec<&str> = all.iter().map(String::as_str).collect();
+        println!("Plan {}", super::short_id(&result.plan_id, &ids));
         for branch in &result.branches {
             println!("{} @ {}: exact-value check {:?}; scanner selected-value check {:?}; scanner findings: {}", branch.name, branch.tip, branch.exact_value_check, branch.scanner_exact_value_check, branch.scanner_findings.map(|n| n.to_string()).unwrap_or_else(|| "unavailable".into()));
         }
@@ -383,9 +465,13 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
             result.operation_record_saved
         );
         println!("Checks cover selected values and stated history only. Original refs remain sensitive; rotate credentials separately.");
+        if !mappings_available {
+            eprintln!("Operation mappings are unavailable because ref metadata was masked; this operation cannot be used for replacement.");
+        }
     }
     Ok(
-        if result.selected_value_checks_passed
+        if mappings_available
+            && result.selected_value_checks_passed
             && result.review_decisions_saved
             && result.operation_record_saved
         {
@@ -394,16 +480,4 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
             ExitCode::FAILURE
         },
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn requires_exactly_one_plan_and_explicit_flags() {
-        assert!(parse(&[]).is_err());
-        assert!(parse(&["id".into(), "other".into()]).is_err());
-        let options = parse(&["id".into(), "--yes".into(), "--json".into()]).unwrap();
-        assert!(options.yes && options.json);
-    }
 }

@@ -1,4 +1,5 @@
 //! Terminal entry point for Sherlock. The desktop application remains the default binary.
+use clap::{CommandFactory, Parser};
 use sherlock_domain::Finding;
 use sherlock_investigation::InvestigationStore;
 use sherlock_scan::Scanner;
@@ -10,55 +11,29 @@ use std::{
 
 #[path = "sherlock_cli/apply.rs"]
 mod apply_cli;
+#[path = "sherlock_cli/args.rs"]
+mod args;
+#[path = "sherlock_cli/history.rs"]
+mod history;
 #[path = "sherlock_cli/plan_store.rs"]
 mod plan_store;
 #[path = "sherlock_cli/planning.rs"]
 mod planning;
+#[path = "sherlock_cli/proposal.rs"]
+mod proposal_cli;
 #[path = "sherlock_cli/skill.rs"]
 mod skill;
 
-const HELP: &str = "\
-Sherlock CLI
-
-Usage: sherlock-cli scan [--repo PATH] [--scanner gitleaks|trufflehog|both] [--scanner-binary PATH --git-binary PATH] [--trufflehog-binary PATH] [--json] [--explicit]
-       sherlock-cli propose --id ID --decision redact|false-positive|accepted-risk|unreviewed [--repo PATH] [--scanner-binary PATH --git-binary PATH] [--trufflehog-binary PATH] [--json]
-       sherlock-cli plan create --ref FULL_REF [--ref FULL_REF ...] [--repo PATH] [--scanner-binary PATH --git-binary PATH] [--trufflehog-binary PATH] [--json]
-       sherlock-cli apply PLAN_ID --scanner-binary PATH --git-binary PATH [--trufflehog-binary PATH] [--repo PATH] [--yes] [--acknowledge-conflicts] [--json]
-       sherlock-cli plan show PLAN_ID [--json]
-       sherlock-cli plan list [--repo PATH] [--json]
-       sherlock-cli plan delete PLAN_ID [--repo PATH] [--json]
-       sherlock-cli skill
-       sherlock-cli skill reference investigation|planning|execution
-       sherlock-cli skill install --project|--global
-
-Scan committed repository history with installed scanners. Detected values are masked
-by default. --explicit reveals values in this command's output, including JSON.
-Paths and other metadata can also be sensitive. Findings are not persisted by scan.
-Pinned Gitleaks uses built-in rules only and excludes repository custom rules and
-ignore files. For both, --scanner-binary selects Gitleaks and --trufflehog-binary
-selects TruffleHog; for either scanner alone, --scanner-binary selects that scanner.
-Apply requires an explicitly approved pinned plan.
-";
-
-fn command_help(args: &[String]) -> Option<&'static str> {
-    let words: Vec<&str> = args
-        .iter()
-        .take_while(|arg| !arg.starts_with('-'))
-        .map(String::as_str)
-        .collect();
-    match words.as_slice() {
-        [] => Some(HELP),
-        ["scan"] => Some("Usage: sherlock-cli scan [--repo PATH] [--scanner gitleaks|trufflehog|both] [--scanner-binary PATH --git-binary PATH] [--trufflehog-binary PATH] [--json] [--explicit]\n\nScan committed history. Values are masked unless --explicit is supplied.\nExample: sherlock-cli scan --scanner gitleaks\n"),
-        ["propose"] => Some("Usage: sherlock-cli propose --id ID --decision redact|false-positive|accepted-risk|unreviewed [--repo PATH] [--scanner-binary PATH --git-binary PATH] [--trufflehog-binary PATH] [--json]\n\nSave a proposed decision for a finding from the latest scan.\nExample: sherlock-cli propose --id FINDING_ID --decision redact\n"),
-        ["plan"] => Some("Usage: sherlock-cli plan create|show|list|delete [OPTIONS]\n\nUse sherlock-cli plan COMMAND --help for command-specific usage.\n"),
-        ["plan", "create"] => Some("Usage: sherlock-cli plan create --ref FULL_REF [--ref FULL_REF ...] [--repo PATH] [--scanner-binary PATH --git-binary PATH] [--trufflehog-binary PATH] [--json]\n\nCreate a reviewable plan from proposed decisions. Pinned binaries are required for an executable plan.\nExample: sherlock-cli plan create --ref refs/heads/main\n"),
-        ["plan", "show"] => Some("Usage: sherlock-cli plan show PLAN_ID [--json]\n\nShow a saved plan for review.\n"),
-        ["plan", "list"] => Some("Usage: sherlock-cli plan list [--repo PATH] [--json]\n\nList saved plans for the repository.\n"),
-        ["plan", "delete"] => Some("Usage: sherlock-cli plan delete PLAN_ID [--repo PATH] [--json]\n\nDelete a saved local plan.\n"),
-        ["apply"] => Some("Usage: sherlock-cli apply PLAN_ID --scanner-binary PATH --git-binary PATH [--trufflehog-binary PATH] [--repo PATH] [--yes] [--acknowledge-conflicts] [--json]\n\nApply an approved pinned plan and verify the resulting redacted branches.\n"),
-        ["skill"] | ["skill", "reference"] | ["skill", "install"] => Some("Usage: sherlock-cli skill [reference investigation|planning|execution | install --project|--global]\n\nShow, inspect, or install the bundled agent skill.\n"),
-        _ => None,
+fn short_id<'a>(id: &'a str, ids: &[&str]) -> &'a str {
+    for len in 4..=id.len() {
+        if ids
+            .iter()
+            .all(|other| *other == id || !other.starts_with(&id[..len]))
+        {
+            return &id[..len];
+        }
     }
+    id
 }
 
 #[derive(Default)]
@@ -70,60 +45,6 @@ struct Options {
     git_binary: Option<PathBuf>,
     json: bool,
     explicit: bool,
-}
-
-fn parse(args: &[String]) -> Result<Options, String> {
-    let mut opts = Options::default();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--json" => opts.json = true,
-            "--explicit" => opts.explicit = true,
-            "--repo" => {
-                i += 1;
-                opts.repo = Some(PathBuf::from(args.get(i).ok_or("--repo requires a path")?));
-            }
-            "--scanner" => {
-                i += 1;
-                opts.scanner = Some(match args.get(i).map(String::as_str) {
-                    Some("gitleaks") => Scanner::Gitleaks,
-                    Some("trufflehog") => Scanner::TruffleHog,
-                    Some("both") => Scanner::Both,
-                    _ => return Err("--scanner requires gitleaks, trufflehog, or both".into()),
-                });
-            }
-            "--scanner-binary" => {
-                i += 1;
-                if opts.scanner_binary.is_some() {
-                    return Err("Scanner binary specified more than once".into());
-                }
-                opts.scanner_binary = Some(PathBuf::from(
-                    args.get(i).ok_or("--scanner-binary requires a path")?,
-                ));
-            }
-            "--git-binary" => {
-                i += 1;
-                if opts.git_binary.is_some() {
-                    return Err("Git binary specified more than once".into());
-                }
-                opts.git_binary = Some(PathBuf::from(
-                    args.get(i).ok_or("--git-binary requires a path")?,
-                ));
-            }
-            "--trufflehog-binary" => {
-                i += 1;
-                if opts.trufflehog_binary.is_some() {
-                    return Err("TruffleHog binary specified more than once".into());
-                }
-                opts.trufflehog_binary = Some(PathBuf::from(
-                    args.get(i).ok_or("--trufflehog-binary requires a path")?,
-                ));
-            }
-            _ => return Err("Unknown argument. Run sherlock-cli --help for usage.".into()),
-        }
-        i += 1;
-    }
-    Ok(opts)
 }
 
 fn available(program: &str) -> bool {
@@ -192,6 +113,18 @@ fn mask(text: &str, secrets: &[&str]) -> String {
     out
 }
 
+fn escape_terminal(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string().chars().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
+}
+
 fn render(
     findings: &[Finding],
     scanner: Scanner,
@@ -200,10 +133,11 @@ fn render(
     ids: &[Option<String>],
     proposals: &std::collections::BTreeMap<String, sherlock_domain::Review>,
 ) -> String {
+    let mut seen_values = std::collections::HashSet::new();
     let values: Vec<&str> = findings
         .iter()
         .map(|f| f.secret.as_str())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && seen_values.insert(*s))
         .collect();
     let safe = |s: &str| {
         if explicit {
@@ -213,59 +147,120 @@ fn render(
         }
     };
     let entries: Vec<_> = findings.iter().enumerate().map(|(index, f)| serde_json::json!({
-        "id": ids.get(index).and_then(|id| id.as_ref()),
-        "proposal": ids.get(index).and_then(|id| id.as_ref()).and_then(|id| proposals.get(id)).map(|review| review.label()),
+        "id": ids.get(index).and_then(|id| id.as_ref()).filter(|id| explicit || !values.iter().any(|value| id.contains(value))),
+        "proposal": ids.get(index).and_then(|id| id.as_ref()).and_then(|id| proposals.get(id)).map(|review| safe(review.label())),
         "scanner": safe(f.scanner), "rule": safe(&f.rule), "path": safe(&f.file),
         "commit": safe(&f.commit), "line": safe(&f.line),
         "value": if f.secret.is_empty() { serde_json::Value::Null } else if explicit {
             serde_json::Value::String(f.secret.clone())
         } else { serde_json::Value::String("[MASKED]".into()) },
-        "review": f.review.label(),
+        "review": safe(f.review.label()),
         "identity_complete": !f.commit.is_empty() && !f.file.is_empty() && !f.line.is_empty() && !f.secret.is_empty(),
     })).collect();
     if json {
-        serde_json::to_string_pretty(&serde_json::json!({"schema_version": 1, "scanner": scanner.label(), "findings": entries})).expect("JSON values serialize")
+        serde_json::to_string_pretty(&serde_json::json!({"schema_version": 1, "scanner": safe(scanner.label()), "findings": entries})).expect("JSON values serialize")
     } else {
         let mut out = format!(
             "Scanner: {}\nFindings: {}\n",
-            scanner.label(),
+            safe(scanner.label()),
             entries.len()
         );
-        for e in entries {
+        let known_ids: Vec<&str> = ids.iter().filter_map(|id| id.as_deref()).collect();
+        for (index, e) in entries.into_iter().enumerate() {
+            let visible_id = ids
+                .get(index)
+                .and_then(|id| id.as_deref())
+                .map(|id| short_id(id, &known_ids))
+                .filter(|id| explicit || !values.iter().any(|value| id.contains(value)))
+                .unwrap_or("(unavailable)");
             out.push_str(&format!(
                 "{} · {} · {} · {}:{} · commit {} · {} · proposal {} · value {}\n",
-                e["id"].as_str().unwrap_or("(unavailable)"),
-                e["scanner"].as_str().unwrap_or(""),
-                e["rule"].as_str().unwrap_or(""),
-                e["path"].as_str().unwrap_or(""),
-                e["line"].as_str().unwrap_or(""),
-                e["commit"].as_str().unwrap_or(""),
-                e["review"].as_str().unwrap_or(""),
-                e["proposal"].as_str().unwrap_or("(none)"),
-                e["value"].as_str().unwrap_or("(unavailable)")
+                visible_id,
+                escape_terminal(e["scanner"].as_str().unwrap_or("")),
+                escape_terminal(e["rule"].as_str().unwrap_or("")),
+                escape_terminal(e["path"].as_str().unwrap_or("")),
+                escape_terminal(e["line"].as_str().unwrap_or("")),
+                escape_terminal(e["commit"].as_str().unwrap_or("")),
+                escape_terminal(e["review"].as_str().unwrap_or("")),
+                escape_terminal(e["proposal"].as_str().unwrap_or("(none)")),
+                escape_terminal(e["value"].as_str().unwrap_or("(unavailable)"))
             ));
+        }
+        out.push_str("Metadata such as paths and commits may be sensitive.\n");
+        if ids.iter().any(Option::is_some) {
+            out.push_str("Next: sherlock-cli propose --id ID --decision redact|false-positive|accepted-risk|unreviewed\n");
         }
         out
     }
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
-        return match command_help(&args) {
-            Some(help) => {
-                print!("{help}");
-                ExitCode::SUCCESS
+    let raw: Vec<std::ffi::OsString> = env::args_os().collect();
+    let json = raw.iter().any(|a| a == "--json");
+    let is_apply = raw.get(1).is_some_and(|a| a == "apply");
+    let cli = match args::Cli::try_parse_from(&raw) {
+        Ok(cli) => cli,
+        Err(error)
+            if matches!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) =>
+        {
+            let _ = error.print();
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            let invalid_arg = error
+                .get(clap::error::ContextKind::InvalidArg)
+                .map(ToString::to_string);
+            let message = match error.kind() {
+                clap::error::ErrorKind::InvalidValue | clap::error::ErrorKind::ValueValidation
+                    if invalid_arg.as_deref().is_some_and(|arg| arg.starts_with("--scanner ")) =>
+                    "--scanner requires gitleaks, trufflehog, or both.",
+                clap::error::ErrorKind::InvalidValue | clap::error::ErrorKind::ValueValidation
+                    if invalid_arg.as_deref().is_some_and(|arg| arg.starts_with("--repo ")) =>
+                    "--repo requires a path.",
+                clap::error::ErrorKind::InvalidValue | clap::error::ErrorKind::ValueValidation =>
+                    "An option value is missing or invalid. Run the command with --help for accepted values.",
+                clap::error::ErrorKind::MissingRequiredArgument
+                    if raw.get(1).is_some_and(|arg| arg == "propose") =>
+                    "Propose requires --id and --decision redact|false-positive|accepted-risk|unreviewed.",
+                clap::error::ErrorKind::MissingRequiredArgument
+                    if raw.get(1).is_some_and(|arg| arg == "plan") && raw.get(2).is_some_and(|arg| arg == "create") =>
+                    "Select at least one full branch ref with --ref.",
+                clap::error::ErrorKind::MissingRequiredArgument | clap::error::ErrorKind::MissingSubcommand =>
+                    "A required argument or command is missing. Run the command with --help for usage.",
+                clap::error::ErrorKind::ArgumentConflict =>
+                    "Arguments conflict or were repeated. Run the command with --help for usage.",
+                clap::error::ErrorKind::TooFewValues =>
+                    "An option requires a value. Run the command with --help for usage.",
+                _ => "Invalid command or arguments. Run sherlock-cli --help for usage.",
+            };
+            if json {
+                if is_apply {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"schema_version":1,"type":"error","error":{"message":message}})
+                    );
+                } else {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"schema_version":1,"error":{"message":message}})
+                    );
+                }
+            } else {
+                eprintln!("Error: {message}");
             }
-            None => {
-                eprintln!("Error: Unknown command. Run sherlock-cli --help for usage.");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    let json = args.iter().any(|a| a == "--json");
-    if args[0] == "apply" {
-        return match apply_cli::run(&args[1..]) {
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(command) = cli.command else {
+        let _ = args::Cli::command().print_help();
+        println!();
+        return ExitCode::SUCCESS;
+    };
+    if let args::Command::Apply(opts) = command {
+        return match apply_cli::run(opts) {
             Ok(code) => code,
             Err(message) => {
                 if json {
@@ -281,171 +276,282 @@ fn main() -> ExitCode {
         };
     }
     let result = (|| -> Result<String, String> {
-        if args[0] == "plan" {
-            return planning::run(&args[1..]);
-        }
-        if args[0] == "skill" {
-            return match &args[1..] {
-                [] => Ok(skill::text().to_owned()),
-                [action, name] if action == "reference" => {
-                    skill::reference(name).map(str::to_owned).ok_or_else(|| {
-                        "Choose a skill reference: investigation, planning, or execution.".into()
-                    })
+        let opts = match command {
+            args::Command::History(opts) => return history::run(opts),
+            args::Command::Plan(opts) => return planning::run(opts.command),
+            args::Command::Skill(opts) => {
+                return match opts.command {
+                    None => Ok(skill::text().to_owned()),
+                    Some(args::SkillCommand::Reference { name }) => skill::reference(name.label())
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            "Choose a skill reference: investigation, planning, or execution."
+                                .into()
+                        }),
+                    Some(args::SkillCommand::Install(scope)) => {
+                        let base = if scope.project {
+                            repository(None)?.join(".agents/skills")
+                        } else {
+                            PathBuf::from(
+                                env::var_os("HOME").ok_or("Could not determine home directory.")?,
+                            )
+                            .join(".agents/skills")
+                        };
+                        let installed = skill::install(&base)
+                            .map_err(|e| format!("Could not install skill: {e}"))?;
+                        Ok(format!("Installed skill at {}", installed.display()))
+                    }
                 }
-                [action, scope] if action == "install" => {
-                    let base = match scope.as_str() {
-                        "--project" => repository(None)?.join(".agents/skills"),
-                        "--global" => PathBuf::from(
-                            env::var_os("HOME").ok_or("Could not determine home directory.")?,
+            }
+            args::Command::Propose(proposal) => {
+                let mut requested = proposal.ids;
+                if let Some(id) = proposal.id {
+                    requested.push(id);
+                }
+                use std::io::IsTerminal;
+                let interactive = requested.is_empty() && proposal.decision.is_none();
+                if interactive
+                    && (!std::io::stdin().is_terminal()
+                        || !std::io::stderr().is_terminal()
+                        || proposal.common.json)
+                {
+                    return Err(
+                        "Non-interactive proposals require finding IDs and --decision.".into(),
+                    );
+                }
+                if !interactive && (requested.is_empty() || proposal.decision.is_none()) {
+                    return Err("Propose requires finding IDs and --decision.".into());
+                }
+                let opts = Options {
+                    repo: proposal.common.repo,
+                    json: proposal.common.json,
+                    scanner_binary: proposal.binaries.scanner_binary,
+                    trufflehog_binary: proposal.binaries.trufflehog_binary,
+                    git_binary: proposal.binaries.git_binary,
+                    ..Options::default()
+                };
+                if opts.scanner_binary.is_some() != opts.git_binary.is_some() {
+                    return Err(
+                        "Pinned scans require both --scanner-binary and --git-binary.".into(),
+                    );
+                }
+                let mut pinned = match opts.scanner_binary.as_deref() {
+                    Some(path) => Some(
+                        sherlock_scan::PinnedGitleaks::from_binaries(
+                            path,
+                            opts.git_binary.as_deref().unwrap(),
                         )
-                        .join(".agents/skills"),
-                        _ => {
+                        .map_err(|_| "Could not pin trusted scanner and Git binaries.")?,
+                    ),
+                    None => None,
+                };
+                let repo = match &pinned {
+                    Some(scanner) => {
+                        let git = sherlock_git::GitContext::new(
+                            scanner.git_executable(),
+                            scanner.private_directory(),
+                        )
+                        .map_err(|_| "Could not initialize trusted Git.")?;
+                        sherlock_git::discover_repository_using(
+                            opts.repo.as_deref().unwrap_or(Path::new(".")),
+                            &git,
+                        )
+                        .map_err(|_| "Could not find the selected Git repository.")?
+                    }
+                    None => repository(opts.repo.as_deref())?,
+                };
+                let store = InvestigationStore::standard(&repo)
+                    .map_err(|_| "Could not open investigation.")?;
+                let state = store.load().map_err(|_| "Could not load investigation.")?;
+                let scanner = match state.scanner.as_deref() {
+                    Some("gitleaks") => Scanner::Gitleaks,
+                    Some("trufflehog") => Scanner::TruffleHog,
+                    Some("both") => Scanner::Both,
+                    _ => return Err("Scan the repository before proposing a decision.".into()),
+                };
+                if let Some(path) = opts.scanner_binary.as_deref() {
+                    pinned = Some(
+                        sherlock_scan::PinnedGitleaks::from_selection(
+                            path,
+                            opts.trufflehog_binary.as_deref(),
+                            opts.git_binary.as_deref().unwrap(),
+                            scanner,
+                        )
+                        .map_err(|_| "Could not pin trusted scanner and Git binaries.")?,
+                    );
+                } else if opts.trufflehog_binary.is_some() {
+                    return Err(
+                        "TruffleHog binary requires pinned scanner and Git binaries.".into(),
+                    );
+                }
+                let mut findings = match &pinned {
+                    Some(pinned) => pinned.scan(&repo),
+                    None => sherlock_scan::scan(&repo, scanner),
+                }
+                .map_err(|_| "Scan failed; proposal was not saved.")?;
+                sherlock_reviews::ReviewStore::standard()
+                    .and_then(|store| store.restore(&repo, &mut findings))
+                    .map_err(|_| "Could not restore accepted desktop reviews.")?;
+                let mut known = Vec::new();
+                for finding in &findings {
+                    match store.identify(finding) {
+                        Ok(id) => known.push((id, finding)),
+                        Err(_)
+                            if finding.commit.is_empty()
+                                || finding.file.is_empty()
+                                || finding.line.is_empty()
+                                || finding.secret.is_empty() => {}
+                        Err(_) => {
                             return Err(
-                                "Choose --project or --global for skill installation.".into()
+                                "Could not identify findings; proposal was not saved.".into()
                             )
                         }
-                    };
-                    let installed = skill::install(&base)
-                        .map_err(|e| format!("Could not install skill: {e}"))?;
-                    Ok(format!("Installed skill at {}", installed.display()))
-                }
-                _ => Err(
-                    "Use skill, skill reference NAME, or skill install --project|--global.".into(),
-                ),
-            };
-        }
-        if args[0] == "propose" {
-            let mut id = None;
-            let mut decision = None;
-            let mut opts_args = Vec::new();
-            let mut i = 1;
-            while i < args.len() {
-                if args[i] == "--id" || args[i] == "--decision" {
-                    let value = args.get(i + 1).ok_or("Missing proposal argument.")?;
-                    if args[i] == "--id" {
-                        id = Some(value.as_str());
-                    } else {
-                        decision = Some(value.as_str());
                     }
-                    i += 2;
+                }
+                let known_ids: Vec<String> = known.iter().map(|(id, _)| id.clone()).collect();
+                let mut values: Vec<&str> = findings
+                    .iter()
+                    .map(|f| f.secret.as_str())
+                    .filter(|v| !v.is_empty())
+                    .collect();
+                let mut selected: Vec<(&String, &Finding, sherlock_domain::Review)> = Vec::new();
+                if interactive {
+                    if known.is_empty() {
+                        return Err("No identifiable findings are available.".into());
+                    }
+                    let chosen = proposal_cli::choose(&known, &state.proposals, &values)?;
+                    for (id, finding) in &known {
+                        if let Some(review) = chosen.get(id) {
+                            selected.push((id, finding, review.clone()));
+                        }
+                    }
+                    if selected.is_empty() {
+                        return Ok("No proposals changed.".into());
+                    }
                 } else {
-                    opts_args.push(args[i].clone());
-                    if args[i] == "--repo"
-                        || args[i] == "--scanner-binary"
-                        || args[i] == "--git-binary"
-                        || args[i] == "--trufflehog-binary"
-                    {
-                        i += 1;
-                        opts_args.push(args.get(i).ok_or("--repo requires a path")?.clone());
+                    let review = proposal.decision.unwrap().review();
+                    for id in &requested {
+                        if id.len() < 4
+                            || !id
+                                .bytes()
+                                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                        {
+                            return Err("Finding ID must be a lowercase hexadecimal prefix of at least four characters.".into());
+                        }
+                        let matching: Vec<_> = known
+                            .iter()
+                            .filter(|(current, _)| current.starts_with(id))
+                            .collect();
+                        if matching.is_empty() {
+                            return Err("Finding ID was not found; proposal was not saved.".into());
+                        }
+                        if matching.len() != 1 {
+                            let known_refs: Vec<&str> =
+                                known_ids.iter().map(String::as_str).collect();
+                            let choices: Vec<&str> = matching
+                                .iter()
+                                .map(|(id, _)| short_id(id, &known_refs))
+                                .filter(|id| !values.iter().any(|v| id.contains(v)))
+                                .collect();
+                            let options = if choices.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" Choose one of: {}.", choices.join(", "))
+                            };
+                            return Err(format!(
+                                "Finding ID is ambiguous.{options} Proposal was not saved."
+                            ));
+                        }
+                        if !selected
+                            .iter()
+                            .any(|(selected_id, _, _)| *selected_id == &matching[0].0)
+                        {
+                            selected.push((&matching[0].0, matching[0].1, review.clone()));
+                        }
                     }
-                    i += 1;
                 }
-            }
-            let opts = parse(&opts_args)?;
-            if opts.scanner_binary.is_some() != opts.git_binary.is_some() {
-                return Err("Pinned scans require both --scanner-binary and --git-binary.".into());
-            }
-            if opts.explicit || opts.scanner.is_some() {
-                return Err("Proposal uses the scanner from the saved investigation.".into());
-            }
-            let id = id.ok_or("A finding --id is required.")?;
-            let review = match decision {
-                Some("redact") => sherlock_domain::Review::Redact,
-                Some("false-positive") => sherlock_domain::Review::FalsePositive,
-                Some("accepted-risk") => sherlock_domain::Review::AcceptedRisk,
-                Some("unreviewed") => sherlock_domain::Review::Unreviewed,
-                _ => return Err("Choose a valid --decision.".into()),
-            };
-            let mut pinned = match opts.scanner_binary.as_deref() {
-                Some(path) => Some(
-                    sherlock_scan::PinnedGitleaks::from_binaries(
-                        path,
-                        opts.git_binary.as_deref().unwrap(),
-                    )
-                    .map_err(|_| "Could not pin trusted scanner and Git binaries.")?,
-                ),
-                None => None,
-            };
-            let repo = match &pinned {
-                Some(scanner) => {
-                    let git = sherlock_git::GitContext::new(
-                        scanner.git_executable(),
-                        scanner.private_directory(),
-                    )
-                    .map_err(|_| "Could not initialize trusted Git.")?;
-                    sherlock_git::discover_repository_using(
-                        opts.repo.as_deref().unwrap_or(Path::new(".")),
-                        &git,
-                    )
-                    .map_err(|_| "Could not find the selected Git repository.")?
+                let current = match &pinned {
+                    Some(scanner) => scanner.scan(&repo),
+                    None => sherlock_scan::scan(&repo, scanner),
                 }
-                None => repository(opts.repo.as_deref())?,
-            };
-            let store =
-                InvestigationStore::standard(&repo).map_err(|_| "Could not open investigation.")?;
-            let state = store.load().map_err(|_| "Could not load investigation.")?;
-            let scanner = match state.scanner.as_deref() {
-                Some("gitleaks") => Scanner::Gitleaks,
-                Some("trufflehog") => Scanner::TruffleHog,
-                Some("both") => Scanner::Both,
-                _ => return Err("Scan the repository before proposing a decision.".into()),
-            };
-            if let Some(path) = opts.scanner_binary.as_deref() {
-                pinned = Some(
-                    sherlock_scan::PinnedGitleaks::from_selection(
-                        path,
-                        opts.trufflehog_binary.as_deref(),
-                        opts.git_binary.as_deref().unwrap(),
-                        scanner,
-                    )
-                    .map_err(|_| "Could not pin trusted scanner and Git binaries.")?,
+                .map_err(|_| "Could not recheck findings; no proposals saved.")?;
+                values.extend(
+                    current
+                        .iter()
+                        .map(|finding| finding.secret.as_str())
+                        .filter(|value| !value.is_empty()),
                 );
-            } else if opts.trufflehog_binary.is_some() {
-                return Err("TruffleHog binary requires pinned scanner and Git binaries.".into());
-            }
-            let findings = match &pinned {
-                Some(pinned) => pinned.scan(&repo),
-                None => sherlock_scan::scan(&repo, scanner),
-            }
-            .map_err(|_| "Scan failed; proposal was not saved.")?;
-            let mut matching = Vec::new();
-            for finding in &findings {
-                match store.identify(finding) {
-                    Ok(current) if current == id => matching.push(finding),
-                    Ok(_) => {}
-                    Err(_)
-                        if finding.commit.is_empty()
-                            || finding.file.is_empty()
-                            || finding.line.is_empty()
-                            || finding.secret.is_empty() => {}
-                    Err(_) => {
-                        return Err("Could not identify findings; proposal was not saved.".into())
-                    }
+                let current_ids: std::collections::HashSet<String> = current
+                    .iter()
+                    .filter_map(|f| store.identify(f).ok())
+                    .collect();
+                if selected.iter().any(|(id, _, _)| !current_ids.contains(*id)) {
+                    return Err("Findings changed; no proposals saved. Scan and try again.".into());
                 }
+                if requested.iter().any(|prefix| {
+                    current_ids
+                        .iter()
+                        .filter(|id| id.starts_with(prefix))
+                        .count()
+                        != 1
+                }) {
+                    return Err(
+                        "Finding IDs changed or became ambiguous; no proposals saved.".into(),
+                    );
+                }
+                let batch: Vec<_> = selected
+                    .iter()
+                    .map(|(_, finding, review)| (*finding, review.clone()))
+                    .collect();
+                store
+                    .propose_batch_if_revision(&batch, state.revision)
+                    .map_err(|_| "Investigation changed or proposal could not be saved.")?;
+                let id = selected[0].0;
+                let decision = proposal.decision.map(|d| mask(d.label(), &values));
+                return if opts.json {
+                    let safe_id = (!values.iter().any(|value| id.contains(value))).then_some(id);
+                    Ok(serde_json::json!({"schema_version":1,"id":safe_id,"proposal":decision,"ids":selected.iter().map(|(id, _, _)| (!values.iter().any(|value| id.contains(value))).then_some(*id)).collect::<Vec<_>>(),"scanner_profile":mask(pinned.as_ref().map(|p| p.profile().profile.as_str()).unwrap_or("standard"), &values)}).to_string())
+                } else {
+                    let known: Vec<&str> = known_ids.iter().map(String::as_str).collect();
+                    let prefix = short_id(id, &known);
+                    let shown_id = if values.iter().any(|value| prefix.contains(value)) {
+                        "(unavailable)"
+                    } else {
+                        prefix
+                    };
+                    let message = if selected.len() == 1 {
+                        format!(
+                            "Saved proposal for {shown_id}: {} (scanner profile: {})",
+                            decision.as_deref().unwrap_or("updated"),
+                            pinned
+                                .as_ref()
+                                .map(|p| p.profile().profile.as_str())
+                                .unwrap_or("standard")
+                        )
+                    } else {
+                        format!(
+                            "Saved proposals for {} findings (scanner profile: {}).",
+                            selected.len(),
+                            pinned
+                                .as_ref()
+                                .map(|p| p.profile().profile.as_str())
+                                .unwrap_or("standard")
+                        )
+                    };
+                    Ok(mask(&message, &values))
+                };
             }
-            if matching.len() != 1 {
-                return Err("Finding is missing or ambiguous; proposal was not saved.".into());
-            }
-            store
-                .propose_if_revision(matching[0], review, state.revision)
-                .map_err(|_| "Investigation changed or proposal could not be saved.")?;
-            return if opts.json {
-                Ok(serde_json::json!({"schema_version":1,"id":id,"proposal":decision,"scanner_profile":pinned.as_ref().map(|p| p.profile().profile.as_str()).unwrap_or("standard")}).to_string())
-            } else {
-                Ok(format!(
-                    "Saved proposal for {id}: {} (scanner profile: {})",
-                    decision.unwrap_or(""),
-                    pinned
-                        .as_ref()
-                        .map(|p| p.profile().profile.as_str())
-                        .unwrap_or("standard")
-                ))
-            };
-        }
-        if args[0] != "scan" {
-            return Err("Unknown command. Run sherlock-cli --help for usage.".into());
-        }
-        let opts = parse(&args[1..])?;
+            args::Command::Scan(scan) => Options {
+                repo: scan.common.repo,
+                json: scan.common.json,
+                scanner_binary: scan.binaries.scanner_binary,
+                trufflehog_binary: scan.binaries.trufflehog_binary,
+                git_binary: scan.binaries.git_binary,
+                scanner: scan.scanner.map(Into::into),
+                explicit: scan.explicit,
+            },
+            args::Command::Apply(_) => unreachable!(),
+        };
         if opts.scanner_binary.is_some() != opts.git_binary.is_some() {
             return Err("Pinned scans require both --scanner-binary and --git-binary.".into());
         }
@@ -610,15 +716,7 @@ mod tests {
         }
     }
     #[test]
-    fn help_is_specific_to_nested_commands() {
-        let args = vec!["plan".into(), "create".into(), "--help".into()];
-        let help = command_help(&args).unwrap();
-        assert!(help.contains("plan create --ref"));
-        assert!(!help.contains("plan delete"));
-        assert!(command_help(&["plan".into(), "unknown".into(), "--help".into()]).is_none());
-    }
-    #[test]
     fn rejects_unknown_scanner() {
-        assert!(parse(&["--scanner".into(), "other".into()]).is_err());
+        assert!(args::Cli::try_parse_from(["sherlock-cli", "scan", "--scanner", "other"]).is_err());
     }
 }

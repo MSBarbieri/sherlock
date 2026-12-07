@@ -6,58 +6,27 @@ use sherlock_plan::{storage::PlanStore, Plan, PlanSummary};
 use sherlock_scan::Scanner;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
     process::Command,
 };
 
-pub fn run(args: &[String]) -> Result<String, String> {
-    let (command, rest) = args.split_first().ok_or("Use plan create or plan show.")?;
-    match command.as_str() {
-        "create" => create(rest),
-        "show" => show(rest),
-        "list" | "delete" => super::plan_store::run(command, rest),
-        _ => Err("Use plan create or plan show.".into()),
+pub fn run(command: super::args::PlanCommand) -> Result<String, String> {
+    use super::args::PlanCommand;
+    match command {
+        PlanCommand::Create(opts) => create(opts),
+        PlanCommand::Show(opts) => show(opts),
+        PlanCommand::List(opts) => super::plan_store::run_list(opts),
+        PlanCommand::Delete(opts) => super::plan_store::run_delete(opts),
     }
 }
 
-fn create(args: &[String]) -> Result<String, String> {
-    let mut selected = Vec::new();
-    let mut repo = None;
-    let mut scanner_binary = None;
-    let mut trufflehog_binary = None;
-    let mut git_binary = None;
-    let mut json = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--json" => json = true,
-            "--repo" | "--ref" | "--scanner-binary" | "--trufflehog-binary" | "--git-binary" => {
-                let value = args
-                    .get(i + 1)
-                    .ok_or("A plan option is missing its value.")?;
-                if args[i] == "--repo" {
-                    repo = Some(PathBuf::from(value));
-                } else if args[i] == "--scanner-binary" {
-                    if scanner_binary.replace(PathBuf::from(value)).is_some() {
-                        return Err("Scanner binary specified more than once.".into());
-                    }
-                } else if args[i] == "--trufflehog-binary" {
-                    if trufflehog_binary.replace(PathBuf::from(value)).is_some() {
-                        return Err("TruffleHog binary specified more than once.".into());
-                    }
-                } else if args[i] == "--git-binary" {
-                    if git_binary.replace(PathBuf::from(value)).is_some() {
-                        return Err("Git binary specified more than once.".into());
-                    }
-                } else {
-                    selected.push(value.clone());
-                }
-                i += 1;
-            }
-            _ => return Err("Unknown plan create option.".into()),
-        }
-        i += 1;
-    }
+fn create(opts: super::args::PlanCreateArgs) -> Result<String, String> {
+    let mut selected = opts.refs;
+    selected.extend(opts.branches);
+    let repo = opts.common.repo;
+    let json = opts.common.json;
+    let scanner_binary = opts.binaries.scanner_binary;
+    let trufflehog_binary = opts.binaries.trufflehog_binary;
+    let git_binary = opts.binaries.git_binary;
     if scanner_binary.is_some() != git_binary.is_some() {
         return Err("Pinned plans require both --scanner-binary and --git-binary.".into());
     }
@@ -77,27 +46,12 @@ fn create(args: &[String]) -> Result<String, String> {
         })
         .transpose()
         .map_err(|_| "Could not initialize trusted Git.")?;
-    if selected.is_empty() {
+    use std::io::IsTerminal;
+    let interactive = selected.is_empty();
+    if interactive && (json || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal())
+    {
         return Err("Select at least one full branch ref with --ref.".into());
     }
-    let unique: BTreeSet<_> = selected.iter().collect();
-    if unique.len() != selected.len() {
-        return Err("A branch was selected more than once.".into());
-    }
-    for name in &selected {
-        if !(name.starts_with("refs/heads/") || name.starts_with("refs/remotes/"))
-            || !git
-                .as_ref()
-                .map_or_else(|| Command::new("git"), |git| git.command())
-                .args(["check-ref-format", name])
-                .output()
-                .map(|s| s.status.success())
-                .unwrap_or(false)
-        {
-            return Err("Expected valid full local or remote-tracking branch refs.".into());
-        }
-    }
-    selected.sort();
     let repo = match &git {
         Some(git) => sherlock_git::discover_repository_using(
             repo.as_deref().unwrap_or(std::path::Path::new(".")),
@@ -106,6 +60,52 @@ fn create(args: &[String]) -> Result<String, String> {
         .map_err(|_| "Could not find the selected Git repository.")?,
         None => repository(repo.as_deref())?,
     };
+    for name in &mut selected {
+        let candidates = if name.starts_with("refs/") {
+            vec![name.clone()]
+        } else {
+            vec![format!("refs/heads/{name}"), format!("refs/remotes/{name}")]
+        };
+        let mut matches = Vec::new();
+        for candidate in candidates {
+            if !(candidate.starts_with("refs/heads/") || candidate.starts_with("refs/remotes/")) {
+                return Err("Expected a local or remote-tracking branch name or ref.".into());
+            }
+            let valid = git
+                .as_ref()
+                .map_or_else(|| Command::new("git"), |g| g.command())
+                .current_dir(&repo)
+                .args(["check-ref-format", &candidate])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !valid {
+                return Err("Expected a valid branch name or ref.".into());
+            }
+            let exists = git
+                .as_ref()
+                .map_or_else(|| Command::new("git"), |g| g.command())
+                .current_dir(&repo)
+                .args(["show-ref", "--verify", "--quiet", &candidate])
+                .output()
+                .map_err(|_| "Could not check branch availability.")?;
+            if exists.status.success() {
+                matches.push(candidate);
+            } else if exists.status.code() != Some(1) {
+                return Err("Could not check branch availability.".into());
+            }
+        }
+        *name = match matches.len() {
+            0 => return Err("A selected branch is unavailable; plan was not created.".into()),
+            1 => matches.remove(0),
+            _ => return Err("A branch name is ambiguous; use its full ref.".into()),
+        };
+    }
+    let unique: BTreeSet<_> = selected.iter().collect();
+    if unique.len() != selected.len() {
+        return Err("A branch was selected more than once.".into());
+    }
+    selected.sort();
     let store = InvestigationStore::standard(&repo).map_err(|_| "Could not open investigation.")?;
     let initial = store.load().map_err(|_| "Could not load investigation.")?;
     let scanner_name = initial
@@ -139,6 +139,38 @@ fn create(args: &[String]) -> Result<String, String> {
         })
         .transpose()
         .map_err(|_| "Could not initialize trusted Git.")?;
+    // Capture candidate tips before the scan. In particular, the user may leave
+    // the picker open while another process changes a branch.
+    let candidates = if interactive {
+        let output = git
+            .as_ref()
+            .map_or_else(|| Command::new("git"), |g| g.command())
+            .current_dir(&repo)
+            .args(["for-each-ref", "--format=%(refname)", "refs/heads/"])
+            .output()
+            .map_err(|_| "Could not list local branches.")?;
+        if !output.status.success() {
+            return Err("Could not list local branches.".into());
+        }
+        let raw = std::str::from_utf8(&output.stdout)
+            .map_err(|_| "Local branch names must be valid UTF-8.")?;
+        let names: Vec<String> = raw
+            .lines()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if names.is_empty() {
+            return Err("No local branches are available; use --ref to select a branch.".into());
+        }
+        names
+    } else {
+        selected.clone()
+    };
+    let before_scan = match &git {
+        Some(git) => sherlock_git::snapshot_refs_using(&repo, &candidates, git),
+        None => sherlock_git::snapshot_refs(&repo, &candidates),
+    }
+    .map_err(|_| "A selected branch is unavailable; plan was not created.")?;
     // Do not forward scanner output or stderr; they may contain secrets.
     let mut findings = match &pinned {
         Some(scanner) => scanner.scan(&repo),
@@ -176,6 +208,49 @@ fn create(args: &[String]) -> Result<String, String> {
         .map(|f| f.secret.as_str())
         .filter(|s| !s.is_empty())
         .collect();
+    if interactive {
+        let branches = &candidates;
+        let head = git
+            .as_ref()
+            .map_or_else(|| Command::new("git"), |git| git.command())
+            .current_dir(&repo)
+            .args(["symbolic-ref", "--quiet", "HEAD"])
+            .output()
+            .ok();
+        let current = head
+            .as_ref()
+            .filter(|o| o.status.success())
+            .and_then(|o| std::str::from_utf8(&o.stdout).ok())
+            .map(str::trim);
+        let defaults = current
+            .and_then(|name| branches.iter().position(|b| *b == name))
+            .into_iter()
+            .collect();
+        let mut picker = cliclack::multiselect(super::mask("Select local branches", &values))
+            .max_rows(12)
+            .initial_values(defaults);
+        for (i, branch) in branches.iter().enumerate() {
+            let safe = super::mask(branch, &values)
+                .chars()
+                .map(|c| {
+                    if c.is_control() {
+                        c.escape_default().to_string()
+                    } else {
+                        c.to_string()
+                    }
+                })
+                .collect::<String>();
+            picker = picker.item(i, safe, "");
+        }
+        let choices = picker
+            .interact()
+            .map_err(|_| "Branch selection cancelled; plan was not created.")?;
+        if choices.is_empty() {
+            return Err("Select at least one branch; plan was not created.".into());
+        }
+        selected = choices.into_iter().map(|i| branches[i].clone()).collect();
+        selected.sort();
+    }
     // Validate all metadata before persisting refs in investigation state.
     if values
         .iter()
@@ -190,6 +265,15 @@ fn create(args: &[String]) -> Result<String, String> {
         None => sherlock_git::snapshot_refs(&repo, &selected),
     }
     .map_err(|_| "A selected branch is unavailable; plan was not created.")?;
+    if snapshots.iter().any(|current| {
+        !before_scan
+            .iter()
+            .any(|previous| previous.name == current.name && previous.tip == current.tip)
+    }) {
+        return Err(
+            "A selected branch changed during the scan or selection; create a new plan.".into(),
+        );
+    }
     let next_revision = if initial.refs == selected {
         initial.revision
     } else {
@@ -282,6 +366,16 @@ fn create(args: &[String]) -> Result<String, String> {
         &evidence,
         git.as_ref(),
     )?;
+    // Check the complete serialized artifact and its derived identifier before
+    // persisting or printing either: even a digest can contain a short value.
+    let serialized = serde_json::to_string(&draft).map_err(|_| "Could not encode plan.")?;
+    let plan_id = draft.identifier()?;
+    if values
+        .iter()
+        .any(|value| serialized.contains(value) || plan_id.contains(value))
+    {
+        return Err("Plan metadata contains a detected value and cannot be stored safely.".into());
+    }
     let current = if initial.refs == selected {
         store
             .load()
@@ -313,23 +407,13 @@ fn create(args: &[String]) -> Result<String, String> {
     Ok(display(&draft, &id, json))
 }
 
-fn show(args: &[String]) -> Result<String, String> {
-    let mut id = None;
-    let mut json = false;
-    for arg in args {
-        if arg == "--json" {
-            json = true;
-        } else if id.is_none() {
-            id = Some(arg.as_str());
-        } else {
-            return Err("Use plan show PLAN_ID [--json].".into());
-        }
-    }
-    let id = id.ok_or("A plan ID is required.")?;
+fn show(opts: super::args::PlanShowArgs) -> Result<String, String> {
+    let id = super::plan_store::resolve_id(&opts.id)?;
+    let json = opts.json;
     let plan = PlanStore::standard()
-        .and_then(|store| store.load(id))
+        .and_then(|store| store.load(&id))
         .map_err(|_| "Could not load or validate plan.")?;
-    Ok(display(&plan, id, json))
+    Ok(display(&plan, &id, json))
 }
 
 pub(super) fn display(plan: &Plan, id: &str, json: bool) -> String {
@@ -344,16 +428,21 @@ pub(super) fn display(plan: &Plan, id: &str, json: bool) -> String {
             "warning": format!("Plan metadata may be sensitive. Exact values selected for redaction affect all supported history on selected branches. Verification has not run. {capability}")
         })).expect("plan is serializable");
     }
+    let all = super::plan_store::all_ids().unwrap_or_default();
+    let known: Vec<&str> = all.iter().map(String::as_str).collect();
+    let shown_id = super::short_id(id, &known);
     let mut output = format!(
-        "Plan {id}\nScanner: {}\nInvestigation revision: {}\n\nSelected branches:\n",
+        "Plan {shown_id}\nScanner: {}\nInvestigation revision: {}\n\nSelected branches:\n",
         plan.scanner, plan.investigation_revision
     );
     for branch in &plan.refs {
         output.push_str(&format!("  {} @ {}\n", branch.name, branch.tip));
     }
     output.push_str("\nProposed decisions:\n");
+    let finding_ids: Vec<&str> = plan.finding_reviews.keys().map(String::as_str).collect();
     for (id, decision) in &plan.decisions {
-        output.push_str(&format!("  {id} · {}\n", decision.label()));
+        let shown = super::short_id(id, &finding_ids);
+        output.push_str(&format!("  {shown} · {}\n", decision.label()));
     }
     output.push_str(&format!("\nUnreviewed findings: {}\nUnavailable findings: {}\nConflicting decisions: {}\nAccepted reviews changed by proposals: {}\n", plan.summary.unreviewed_findings, plan.summary.unavailable_findings, plan.summary.conflicting_findings, plan.summary.overridden_accepted_reviews));
     output.push_str(&format!("\nRedact replaces each selected exact value throughout supported history on every selected branch. Conflicting decisions may still be affected. Verification has not run. Plan metadata may be sensitive. {capability}\n"));
@@ -382,7 +471,8 @@ pub(super) fn finding_details(
             "id": super::mask(id, &known), "scanner": super::mask(finding.scanner, &known),
             "rule": super::mask(&finding.rule, &known), "path": super::mask(&finding.file, &known),
             "line": super::mask(&finding.line, &known), "commit": super::mask(&finding.commit, &known),
-            "accepted": finding.review.label(), "proposed": proposed.map(|review| review.label()),
+            "accepted": super::mask(finding.review.label(), &known),
+            "proposed": proposed.map(|review| super::mask(review.label(), &known)),
             "conflict": redact.contains(&finding.secret.as_str()) && matches!(effective, sherlock_domain::Review::FalsePositive | sherlock_domain::Review::AcceptedRisk),
         })
     }).collect()

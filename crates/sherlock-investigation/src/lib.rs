@@ -314,6 +314,28 @@ impl InvestigationStore {
         })
     }
 
+    /// Atomically apply a group of proposals against the chosen snapshot.
+    pub fn propose_batch_if_revision(
+        &self,
+        findings: &[(&Finding, Review)],
+        expected_revision: u64,
+    ) -> Result<Investigation, String> {
+        self.update(|state, key| {
+            if state.revision != expected_revision {
+                return Err("Investigation changed; rescan and try again".into());
+            }
+            for (finding, review) in findings {
+                let id = self.identity(key, finding)?;
+                if *review == Review::Unreviewed {
+                    state.proposals.remove(&id);
+                } else {
+                    state.proposals.insert(id, review.clone());
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn set_refs(&self, mut refs: Vec<String>) -> Result<Investigation, String> {
         refs.sort();
         refs.dedup();
